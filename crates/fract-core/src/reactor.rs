@@ -41,6 +41,8 @@ pub enum Input {
     /// Another window manager is running (its name), or none is. Two managers
     /// moving the same windows fight, so Fract does not tile while one runs.
     OtherManager(Option<String>),
+    /// The left mouse button went down.
+    MouseDown,
     /// The left mouse button was released: a drag of a tiled window may
     /// have ended, so frames are checked again.
     MouseUp,
@@ -75,12 +77,22 @@ pub enum Effect {
     /// Put the mouse pointer here, unless it is already inside `unless_inside`.
     MoveMouse { x: f64, y: f64, unless_inside: Rect },
     /// Start a program and do not wait for it.
-    Spawn(Vec<String>),
+    Spawn { args: Vec<String>, env: Vec<(String, String)> },
+    /// Set a true-or-false Accessibility attribute of a window (macOS
+    /// fullscreen, minimized).
+    SetWindowFlag { pid: i32, native_id: u32, attribute: String, value: bool },
+    /// What the menu bar shows (`None`: no menu bar item).
+    MenuBar(Option<crate::tiling::MenuState>),
     /// Let every key through (an app listed in exclude-bindings-for-apps is
     /// in front), or listen again.
     BindingsPaused(bool),
     /// Send `Input::Tick` after this long.
     WakeAfter(std::time::Duration),
+    /// Write the hints file (workspaces by app and title hash).
+    SaveHints(crate::tiling::HintStore),
+    /// Run this command through the daemon (from a binding run by
+    /// trigger-binding or a callback: reload-config, enable).
+    RunCommand(Command),
 }
 
 pub struct Reactor {
@@ -97,6 +109,8 @@ pub struct Reactor {
     lock_announced: bool,
     other_manager: Option<String>,
     bindings_paused: bool,
+    /// The menu bar state last sent (`None` until the first).
+    last_menu: Option<Option<crate::tiling::MenuState>>,
 }
 
 /// While the screen is locked, macOS answers every app's window list with
@@ -119,6 +133,7 @@ impl Reactor {
             lock_announced: false,
             other_manager: None,
             bindings_paused: false,
+            last_menu: None,
         }
     }
 
@@ -148,7 +163,20 @@ impl Reactor {
             }
             Input::OtherManager(name) => self.other_manager = name,
             Input::Tick => {}
-            Input::MouseUp => repair = true,
+            Input::MouseDown => {
+                if self.tiling.enabled {
+                    self.tiling.now = now;
+                    self.tiling.mouse_down(&self.model);
+                }
+            }
+            Input::MouseUp => {
+                self.tiling.now = now;
+                // After a press on a window, the repair waits for the drag to
+                // be judged (process_drag); otherwise it happens now.
+                if !(self.tiling.enabled && self.tiling.mouse_released()) {
+                    repair = true;
+                }
+            }
             Input::AppLaunched(info) => self.launched(info, &mut fx),
             Input::AppActivated(pid) => {
                 self.model.frontmost = Some(pid);
@@ -204,8 +232,16 @@ impl Reactor {
         self.tiling.now = now;
         if self.tiling.enabled {
             let mut changed = self.tiling.expire_focus(&self.model, now, &mut fx);
+            self.tiling.mac_focus_before = focus_before.0;
             changed |= self.tiling.sync(&mut self.model);
+            // Before follow_focus: macOS's own reaction to a close is ignored.
+            changed |= self.tiling.after_close(&self.model, now, &mut fx);
             changed |= self.tiling.follow_focus(&self.model, focus_before.0, &mut fx);
+            changed |= self.tiling.process_deferred_show(&self.model, &mut fx);
+            if let Some(dragged) = self.tiling.process_drag(&self.model, &mut fx) {
+                changed |= dragged;
+                repair = true;
+            }
             if changed || repair {
                 self.tiling.apply(&self.model, repair, &mut fx);
             }
@@ -213,8 +249,40 @@ impl Reactor {
             if let Some(after) = self.tiling.wake_needed() {
                 fx.push(Effect::WakeAfter(after));
             }
+            self.run_callbacks(now, &mut fx);
         }
+        self.update_menu(&mut fx);
         fx
+    }
+
+    /// Runs the commands callbacks queued (on-focus-changed,
+    /// after-startup-command). Bounded, in case callbacks queue more.
+    fn run_callbacks(&mut self, now: Instant, fx: &mut Vec<Effect>) {
+        for _ in 0..32 {
+            if self.tiling.callbacks.is_empty() {
+                return;
+            }
+            let queued = std::mem::take(&mut self.tiling.callbacks);
+            for c in queued {
+                // reload-config needs the file system, enable the other-manager
+                // check: the daemon runs those.
+                if matches!(c, Command::ReloadConfig | Command::Enable(_)) {
+                    fx.push(Effect::RunCommand(c));
+                } else if let Err(e) = self.tiling.run(&mut self.model, &c, fx, now, None) {
+                    fx.push(Effect::Log(format!("callback {c:?}: {e}")));
+                }
+            }
+        }
+        self.tiling.callbacks.clear();
+    }
+
+    /// Sends the menu bar its new state when it changed.
+    fn update_menu(&mut self, fx: &mut Vec<Effect>) {
+        let state = self.tiling.config.menu_bar.then(|| self.tiling.menu_state());
+        if self.last_menu.as_ref() != Some(&state) {
+            self.last_menu = Some(state.clone());
+            fx.push(Effect::MenuBar(state));
+        }
     }
 
     /// Lets every key through while an app from exclude-bindings-for-apps
@@ -295,6 +363,17 @@ impl Reactor {
 
     /// `run` at a given time (tests use made-up times).
     pub fn run_at(&mut self, command: &Command, now: Instant) -> (Result<(), String>, Vec<Effect>) {
+        self.run_on(command, now, None)
+    }
+
+    /// Runs a command on a given window (`--window-id`) instead of the
+    /// focused one.
+    pub fn run_on(
+        &mut self,
+        command: &Command,
+        now: Instant,
+        target: Option<crate::model::WindowId>,
+    ) -> (Result<(), String>, Vec<Effect>) {
         let mut fx = Vec::new();
         self.tiling.now = now;
         let turning_off = matches!(command, Command::Enable(t) if !t.apply(self.tiling.enabled));
@@ -313,8 +392,12 @@ impl Reactor {
                 }
             }
             Command::ReloadConfig => Err("reload-config is handled by the daemon".into()),
-            _ => self.tiling.run(&mut self.model, command, &mut fx, now),
+            _ => self.tiling.run(&mut self.model, command, &mut fx, now, target),
         };
+        if self.tiling.enabled {
+            self.run_callbacks(now, &mut fx);
+        }
+        self.update_menu(&mut fx);
         (result, fx)
     }
 
@@ -329,6 +412,7 @@ impl Reactor {
             fx.push(self.tiling.hotkeys());
             self.tiling.apply(&self.model, false, &mut fx);
         }
+        self.update_menu(&mut fx);
         fx
     }
 
@@ -356,6 +440,7 @@ impl Reactor {
         Tree {
             enabled,
             mode: self.tiling.mode.clone(),
+            modes: self.tiling.config.modes.keys().cloned().collect(),
             focused_workspace: enabled.then(|| self.tiling.focused_workspace.clone()),
             monitors: self.tiling.monitor_views(),
             workspaces: if enabled { self.tiling.workspace_views(&self.model) } else { Vec::new() },
@@ -375,7 +460,13 @@ impl Reactor {
                 "other-window-manager": self.other_manager(),
             })),
             Request::ListApps => ok_line(self.model.app_views()),
-            Request::ListWindows => ok_line(self.model.window_views()),
+            Request::ListWindows => {
+                let mut views = self.model.window_views();
+                for v in &mut views {
+                    v.workspace = self.tiling.workspace_of(v.id).map(String::from);
+                }
+                ok_line(views)
+            }
             Request::Tree => ok_line(self.tree()),
             Request::DebugWindow { .. }
             | Request::Subscribe
@@ -599,7 +690,8 @@ mod tests {
     #[test]
     fn menu_bar_agents_are_watched_only_once_activated() {
         let mut r = Reactor::new(Rules::builtin());
-        assert!(r.handle(Input::AppLaunched(app(5, AppPolicy::Accessory))).is_empty());
+        let fx = r.handle(Input::AppLaunched(app(5, AppPolicy::Accessory)));
+        assert!(fx.iter().all(|e| matches!(e, Effect::MenuBar(_))), "{fx:?}");
         assert!(r.model.apps.is_empty());
         let fx = r.handle(Input::AppActivated(5));
         assert!(fx.contains(&Effect::StartApp(app(5, AppPolicy::Accessory))));
@@ -1026,6 +1118,8 @@ mod tests {
             },
             later,
         );
+        assert!(writes(&fx).is_empty(), "not yet: a quit may explain it");
+        let fx = r.handle_at(Input::Tick, later + std::time::Duration::from_millis(150));
         assert_eq!(r.tiling.focused_workspace, "2");
         assert_eq!(writes(&fx), vec![(11, SCREEN), (10, parked(1200.0, 800.0))]);
     }
@@ -1135,6 +1229,255 @@ mod tests {
         assert!(r.tiling.monitors.iter().all(|m| m.workspace != crate::tiling::SCRATCHPAD));
     }
 
+    /// A second app (pid 2) with one window, on workspace 2, focused there.
+    fn with_second_app_on_workspace_2(r: &mut Reactor) {
+        r.handle(Input::AppLaunched(app(2, AppPolicy::Regular)));
+        r.handle(Input::Snapshot {
+            pid: 2,
+            result: Ok(AppSnapshot {
+                windows: vec![WindowInfo { frame: Some(SCREEN), ..win(20) }],
+                focused: Some(20),
+                ..Default::default()
+            }),
+        });
+        let id = r.model.by_native[&(2, 20)];
+        let (result, _) =
+            r.run_on(&crate::command::parse("move-node-to-workspace 2").unwrap(), Instant::now(), Some(id));
+        result.unwrap();
+    }
+
+    #[test]
+    fn closing_the_last_window_of_a_workspace_goes_back_to_the_previous_one() {
+        let mut r = tiling();
+        with_second_app_on_workspace_2(&mut r);
+        let t = |ms| Instant::now() + std::time::Duration::from_millis(ms);
+        // Command-Tab to app 2: its workspace is shown.
+        r.handle_at(Input::AppActivated(2), t(1000));
+        r.handle_at(Input::Tick, t(1150)); // shown after the short wait for a quit
+        assert_eq!(r.tiling.focused_workspace, "2");
+        // Quit app 2: workspace 2 is empty, so back to workspace 1, whatever
+        // app macOS brings forward by itself.
+        let fx = r.handle_at(Input::AppTerminated(2), t(2000));
+        assert_eq!(r.tiling.focused_workspace, "1");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Focus { pid: 1, .. })), "{fx:?}");
+    }
+
+    #[test]
+    fn quitting_an_app_keeps_focus_on_its_workspace_despite_macos() {
+        let mut r = tiling();
+        with_second_app_on_workspace_2(&mut r);
+        let t = |ms| Instant::now() + std::time::Duration::from_millis(ms);
+        // App 3 has one window on workspace 1, and it has focus.
+        r.handle_at(Input::AppLaunched(app(3, AppPolicy::Regular)), t(1000));
+        r.handle_at(
+            Input::Snapshot {
+                pid: 3,
+                result: Ok(AppSnapshot {
+                    windows: vec![WindowInfo { frame: Some(SCREEN), ..win(30) }],
+                    focused: Some(30),
+                    ..Default::default()
+                }),
+            },
+            t(1000),
+        );
+        r.handle_at(Input::AppActivated(3), t(1100));
+        assert_eq!(r.tiling.focused_workspace, "1");
+        // Command-Q on app 3; macOS then brings app 2 forward on its own,
+        // whose window is on hidden workspace 2.
+        let fx = r.handle_at(Input::AppTerminated(3), t(2000));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Focus { pid: 1, .. })), "{fx:?}");
+        r.handle_at(Input::AppActivated(2), t(2050));
+        r.handle_at(Input::Tick, t(2200));
+        assert_eq!(r.tiling.focused_workspace, "1", "macOS's own pick is ignored");
+        // Fract's focus lands on app 1, as it does on a real Mac.
+        r.handle_at(Input::AppActivated(1), t(2250));
+        r.handle_at(Input::Tick, t(3000));
+        assert_eq!(r.tiling.focused_workspace, "1", "also after the wait");
+    }
+
+    #[test]
+    fn focus_back_and_forth_summon_and_auto_back_and_forth() {
+        let mut r = tiling();
+        with_second_app_on_workspace_2(&mut r);
+        let t = |ms| Instant::now() + std::time::Duration::from_millis(ms);
+        r.handle_at(Input::AppActivated(2), t(1000));
+        r.handle_at(Input::Tick, t(1150)); // shown after the short wait for a quit
+        assert_eq!(r.tiling.focused_workspace, "2");
+        let (result, fx) = r.run_at(&crate::command::parse("focus-back-and-forth").unwrap(), t(1100));
+        result.unwrap();
+        assert_eq!(r.tiling.focused_workspace, "1");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Focus { pid: 1, .. })));
+        r.run_at(&crate::command::parse("workspace 1 --auto-back-and-forth").unwrap(), t(1200)).0.unwrap();
+        assert_eq!(r.tiling.focused_workspace, "2");
+        r.run_at(&crate::command::parse("summon-workspace 1").unwrap(), t(1300)).0.unwrap();
+        assert_eq!(r.tiling.monitors[0].workspace, "1");
+    }
+
+    #[test]
+    fn dragging_an_edge_resizes_and_dropping_on_a_window_swaps() {
+        let mut r = tiling();
+        let t = |ms| Instant::now() + std::time::Duration::from_millis(ms);
+        let left = Rect::new(0.0, 0.0, 600.0, 800.0);
+        let right = Rect::new(600.0, 0.0, 600.0, 800.0);
+        // The user drags 11's right edge to 800 points.
+        snap_at(&mut r, &[(11, left), (10, right)], 11, false, t(900));
+        r.handle_at(Input::MouseDown, t(950));
+        snap_at(&mut r, &[(11, Rect::new(0.0, 0.0, 800.0, 800.0)), (10, right)], 11, false, t(1000));
+        assert!(writes(&r.handle_at(Input::MouseUp, t(1100))).is_empty(), "judged once settled");
+        let fx = r.handle_at(Input::Tick, t(1300));
+        assert!(writes(&fx).contains(&(10, Rect::new(800.0, 0.0, 400.0, 800.0))), "{fx:?}");
+        // Then drags 11 (now 800 wide) onto 10.
+        snap_at(
+            &mut r,
+            &[(11, Rect::new(0.0, 0.0, 800.0, 800.0)), (10, Rect::new(800.0, 0.0, 400.0, 800.0))],
+            11,
+            false,
+            t(1150),
+        );
+        r.handle_at(Input::MouseDown, t(1160));
+        snap_at(
+            &mut r,
+            &[(11, Rect::new(700.0, 50.0, 800.0, 800.0)), (10, Rect::new(800.0, 0.0, 400.0, 800.0))],
+            11,
+            false,
+            t(1200),
+        );
+        r.handle_at(Input::MouseUp, t(1300));
+        r.handle_at(Input::Tick, t(1500));
+        assert_eq!(tiled(&r), vec![WindowId(1), WindowId(2)], "swapped: 10 left, 11 right");
+        let _ = left;
+    }
+
+    #[test]
+    fn callbacks_run_with_aerospace_variables_and_the_menu_bar_follows() {
+        let mut r = tiling();
+        r.set_config(
+            Config::parse(
+                "exec-on-workspace-change = ['/bin/sh', '-c', 'true']\non-focus-changed = ['move-mouse window-lazy-center']\n",
+            )
+            .unwrap(),
+        );
+        let fx = cmd(&mut r, "workspace 3");
+        let Some(Effect::Spawn { env, .. }) = fx.iter().find(|e| matches!(e, Effect::Spawn { .. })) else {
+            panic!("{fx:?}")
+        };
+        assert!(env.contains(&("AEROSPACE_FOCUSED_WORKSPACE".into(), "3".into())));
+        assert!(env.contains(&("FRACT_PREV_WORKSPACE".into(), "1".into())));
+        let Some(Effect::MenuBar(Some(menu))) = fx.iter().rev().find(|e| matches!(e, Effect::MenuBar(_))) else {
+            panic!("{fx:?}")
+        };
+        assert_eq!(menu.workspace, "3");
+        cmd(&mut r, "workspace 1");
+        // Back on the same window: focus did not change, nothing runs.
+        let fx = cmd(&mut r, "focus right");
+        assert!(fx.iter().any(|e| matches!(e, Effect::MoveMouse { .. })), "on-focus-changed ran: {fx:?}");
+    }
+
+    #[test]
+    fn windows_find_their_workspace_again_after_a_restart_of_the_mac() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 4");
+        // Switching off saves the hints; titles only as hashes.
+        let (_, fx) = r.run(&Command::Enable(crate::command::Toggle::Off));
+        let Some(Effect::SaveHints(store)) = fx.iter().find(|e| matches!(e, Effect::SaveHints(_))) else {
+            panic!("{fx:?}")
+        };
+        let text = serde_json::to_string(store).unwrap();
+        assert!(!text.contains("window 11"), "no titles in the file: {text}");
+        assert!(
+            store.hints.iter().any(|h| h.title_hash == crate::tiling::title_hash("window 11") && h.workspace == "4")
+        );
+        // After a reboot (other process ids): the hints place the windows.
+        let mut fresh = started();
+        fresh.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        snap_frames(&mut fresh, &[(10, SCREEN), (11, SCREEN)], 10);
+        fresh.tiling.hint_store = store.clone();
+        fresh.tiling.use_hints_at_next_start();
+        fresh.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
+        assert_eq!(fresh.tiling.workspace_of(WindowId(2)), Some("4"));
+        // Hints merge: an app quitting does not erase them.
+        fresh.handle(Input::AppTerminated(1));
+        let (_, fx) = fresh.run(&Command::Enable(crate::command::Toggle::Off));
+        assert!(fx.iter().all(|e| !matches!(e, Effect::SaveHints(_))), "nothing new to save");
+        assert_eq!(fresh.tiling.hint_store.hints.len(), store.hints.len());
+    }
+
+    #[test]
+    fn move_mouse_aims_at_where_the_window_goes_not_where_it_was_parked() {
+        let mut r = tiling();
+        r.set_config(Config::parse("on-focus-changed = ['move-mouse window-lazy-center']").unwrap());
+        with_second_app_on_workspace_2(&mut r);
+        let fx = cmd(&mut r, "workspace 2");
+        let Some(Effect::MoveMouse { x, y, .. }) = fx.iter().find(|e| matches!(e, Effect::MoveMouse { .. })) else {
+            panic!("{fx:?}")
+        };
+        assert!(*x < SCREEN.right() && *y < SCREEN.bottom(), "({x}, {y}) is on screen");
+    }
+
+    #[test]
+    fn a_quit_reported_after_the_next_apps_activation_still_counts_as_a_close() {
+        let mut r = tiling();
+        with_second_app_on_workspace_2(&mut r);
+        let t = |ms| Instant::now() + std::time::Duration::from_millis(ms);
+        r.handle_at(Input::AppActivated(1), t(1000));
+        // macOS: app 2 activates first, then app 1's quit arrives.
+        r.handle_at(Input::AppActivated(2), t(2000));
+        assert_eq!(r.tiling.focused_workspace, "1", "the switch waits");
+        r.handle_at(Input::AppTerminated(1), t(2020));
+        r.handle_at(Input::Tick, t(2200));
+        // Workspace 1 is empty now and there is no earlier workspace: Fract
+        // follows macOS rather than leave focus in an invisible window.
+        r.handle_at(Input::Tick, t(3000));
+        assert_eq!(r.tiling.focused_workspace, "2");
+    }
+
+    #[test]
+    fn a_click_is_not_a_drag_even_on_a_window_that_refuses_its_size() {
+        let mut r = tiling();
+        let t = |ms| Instant::now() + std::time::Duration::from_millis(ms);
+        // The app keeps 11 at 560 wide instead of 600.
+        let clamped = Rect::new(0.0, 0.0, 560.0, 800.0);
+        let right = Rect::new(600.0, 0.0, 600.0, 800.0);
+        snap_at(&mut r, &[(11, clamped), (10, right)], 11, false, t(500));
+        let mut written = 0;
+        for i in 0..10u64 {
+            r.handle_at(Input::MouseDown, t(1000 + i * 400));
+            r.handle_at(Input::MouseUp, t(1050 + i * 400));
+            written += writes(&r.handle_at(Input::Tick, t(1300 + i * 400))).len();
+        }
+        assert!(written <= 2, "bounded retries, no write per click: {written}");
+        assert_eq!(
+            r.tiling.workspaces["1"].layout.frames(SCREEN, crate::layout::Gaps::uniform(0.0, 0.0))[0].1.width,
+            600.0
+        );
+    }
+
+    #[test]
+    fn focus_back_and_forth_never_shows_the_scratchpad() {
+        let mut r = tiling();
+        cmd(&mut r, "focus right");
+        cmd(&mut r, "focus left");
+        cmd(&mut r, "scratchpad");
+        let _ = r.run(&crate::command::parse("focus-back-and-forth").unwrap());
+        assert!(r.tiling.monitors.iter().all(|m| m.workspace != crate::tiling::SCRATCHPAD));
+        assert_ne!(r.tiling.focused_workspace, crate::tiling::SCRATCHPAD);
+    }
+
+    #[test]
+    fn window_id_works_on_hidden_windows_and_leaves_focus_alone() {
+        let mut r = tiling();
+        with_second_app_on_workspace_2(&mut r);
+        let hidden = r.model.by_native[&(2, 20)];
+        let (result, fx) = r.run_on(&Command::Close, Instant::now(), Some(hidden));
+        result.unwrap();
+        assert!(fx.contains(&Effect::Close { pid: 2, native_id: 20 }));
+        let other = r.model.by_native[&(1, 10)];
+        let (result, fx) =
+            r.run_on(&crate::command::parse("move-node-to-workspace 5").unwrap(), Instant::now(), Some(other));
+        result.unwrap();
+        assert!(fx.iter().all(|e| !matches!(e, Effect::Focus { .. })), "focus stays: {fx:?}");
+    }
+
     #[test]
     fn window_rules_float_and_place_new_windows() {
         let mut r = tiling();
@@ -1211,6 +1554,30 @@ mod tests {
     }
 
     #[test]
+    fn trigger_binding_runs_what_a_key_is_bound_to() {
+        let mut r = tiling();
+        let fx = cmd(&mut r, "trigger-binding alt-2");
+        assert_eq!(r.tiling.focused_workspace, "2", "{fx:?}");
+        assert!(
+            r.run(&crate::command::parse("trigger-binding alt-q").unwrap()).0.unwrap_err().contains("nothing is bound")
+        );
+    }
+
+    #[test]
+    fn triggering_a_binding_with_reload_config_hands_it_to_the_daemon() {
+        let mut r = tiling();
+        let fx = cmd(&mut r, "trigger-binding esc --mode service");
+        assert!(fx.contains(&Effect::RunCommand(Command::ReloadConfig)), "{fx:?}");
+        assert_eq!(r.tiling.mode, "main");
+        let mut r = tiling();
+        r.set_config(Config::parse("after-startup-command = ['reload-config']").unwrap());
+        r.run(&Command::Enable(crate::command::Toggle::Off)).0.unwrap();
+        let (result, fx) = r.run(&Command::Enable(crate::command::Toggle::On));
+        result.unwrap();
+        assert!(fx.contains(&Effect::RunCommand(Command::ReloadConfig)));
+    }
+
+    #[test]
     fn the_scratchpad_sends_and_summons_a_window() {
         let mut r = tiling();
         cmd(&mut r, "scratchpad");
@@ -1228,9 +1595,12 @@ mod tests {
     fn close_all_but_current_and_shell_commands() {
         let mut r = tiling();
         let fx = cmd(&mut r, "close-all-windows-but-current");
-        assert_eq!(fx, vec![Effect::Close { pid: 1, native_id: 10 }]);
+        assert_eq!(
+            fx.iter().filter(|e| matches!(e, Effect::Close { .. })).collect::<Vec<_>>(),
+            vec![&Effect::Close { pid: 1, native_id: 10 }]
+        );
         let fx = cmd(&mut r, "volume set 0");
-        assert!(matches!(&fx[0], Effect::Spawn(args) if args[0] == "/usr/bin/osascript"));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Spawn { args, .. } if args[0] == "/usr/bin/osascript")));
     }
 
     #[test]

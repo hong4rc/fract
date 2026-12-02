@@ -97,7 +97,9 @@ Try, with your usual AeroSpace keys:
   open a new window, close one, minimize one and bring it back,
     Command-H an app and bring it back;
   open a browser sign-in popup (it should float; a normal new tab window tiles);
-  drag a tiled window somewhere and let go (it should snap back);
+  drag a tiled window's edge (the neighbours follow); drag a tiled window onto
+    another one and let go (they swap); drag it onto empty space (it snaps back);
+  look at the menu bar: it shows the workspace name (and the mode in service mode);
   lock the screen and unlock it (the layout should stay as it was).
 EOF
 pause "When you are done,"
@@ -112,7 +114,11 @@ Try:
   alt-1 ... alt-9 and alt-letters to switch; alt-shift-<n> to send a window away;
   alt-tab to go back and forth;
   Command-Tab to an app whose window is on another workspace (Fract should
-    switch to that workspace);
+    switch to that workspace), then quit that app with Command-Q (Fract should
+    go back to the workspace you came from if that one is now empty, or stay
+    and focus the next window there);
+  fract focus-back-and-forth (or bind it) to jump to the window before;
+  pick a workspace from the menu bar menu;
   look at the bottom-right corner: a hidden window may leave a thin sliver.
 EOF
 pause "When you are done,"

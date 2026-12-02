@@ -41,6 +41,15 @@ pub fn state() -> PathBuf {
     }
 }
 
+/// The hints file: each window's workspace by app and title hash, kept
+/// across restarts of the Mac. Next to the state file.
+pub fn hints() -> PathBuf {
+    state().with_file_name(match std::env::var_os("FRACT_SOCKET") {
+        Some(_) => "hints-test.json",
+        None => "hints.json",
+    })
+}
+
 /// The launchd agent that starts Fract at login and restarts it after a crash.
 pub fn launch_agent() -> PathBuf {
     home().join("Library/LaunchAgents/dev.fract.Fract.plist")

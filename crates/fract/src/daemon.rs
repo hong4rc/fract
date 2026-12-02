@@ -73,6 +73,8 @@ pub enum Msg {
     ConfigChanged,
     /// Every app running at startup has been reported.
     StartupListed,
+    /// A menu bar item was picked: a command line, or "open-config" / "quit".
+    MenuPick(String),
 }
 
 struct Options {
@@ -159,6 +161,12 @@ pub fn run(args: &[String]) -> i32 {
     // the reactor ignores the duplicate.
     let _observers = workspace::observe(sink.clone());
     let _display = display::observe(sink.clone(), mtm);
+    {
+        let tx = tx.clone();
+        fract_macos::menubar::set_sink(Arc::new(move |pick| {
+            let _ = tx.send(Msg::MenuPick(pick));
+        }));
+    }
     sink(display::screens(mtm));
     sink(Input::OtherManager(processes::other_window_manager().map(String::from)));
     for app in workspace::running_apps() {
@@ -187,6 +195,7 @@ pub fn run(args: &[String]) -> i32 {
         config_text: None,
         enable_when_scanned: false,
         listed: false,
+        queued: Vec::new(),
         journal,
     };
     thread::Builder::new().name("reactor".into()).spawn(move || daemon.run(rx)).expect("spawn reactor thread");
@@ -214,8 +223,8 @@ fn read_journal() -> Option<Journal> {
     let text = std::fs::read_to_string(paths::state()).ok()?;
     match serde_json::from_str::<Journal>(&text) {
         Ok(j) if j.boot_time.is_some() && j.boot_time != boot_time() => {
-            // Process ids repeat after a restart of the Mac; the file could
-            // name unrelated windows.
+            // Process ids repeat after a restart of the Mac, so the file could
+            // name unrelated windows (hints.json covers restarts).
             log!("ignoring the state file of an earlier boot");
             None
         }
@@ -241,6 +250,50 @@ fn boot_time() -> Option<u64> {
     ok.then_some(tv.tv_sec as u64)
 }
 
+/// Reads the hints file into the reactor; after a restart of the Mac, the
+/// next start of tiling puts windows on the workspaces they remember.
+fn load_hints(reactor: &mut Reactor) {
+    let Ok(text) = std::fs::read_to_string(paths::hints()) else { return };
+    match serde_json::from_str::<fract_core::tiling::HintStore>(&text) {
+        Ok(store) => {
+            let rebooted = store.boot_time.is_some() && store.boot_time != boot_time();
+            reactor.tiling.hint_store = store;
+            if rebooted {
+                log!(
+                    "the Mac restarted since the hints were saved; windows go back to their workspaces when tiling starts"
+                );
+                reactor.tiling.use_hints_at_next_start();
+            }
+        }
+        Err(e) => log!("ignoring an unreadable hints file: {e}"),
+    }
+}
+
+fn write_hints(store: &fract_core::tiling::HintStore) {
+    let store = fract_core::tiling::HintStore { boot_time: boot_time(), ..store.clone() };
+    match serde_json::to_vec(&store) {
+        Ok(bytes) => {
+            if let Err(e) = write_private(&paths::hints(), &bytes) {
+                log!("cannot write the hints file: {e}");
+            }
+        }
+        Err(e) => log!("cannot encode the hints: {e}"),
+    }
+}
+
+/// Writes a file only its owner can read, through a temporary file and a
+/// rename, synced to disk first: a crash or power cut leaves the old file or
+/// the new one, never a torn one.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Writes the state file atomically (a crash mid-write leaves the old one),
 /// or deletes it.
 fn write_journal(journal: Option<&Journal>) {
@@ -248,17 +301,8 @@ fn write_journal(journal: Option<&Journal>) {
     STATE_GENERATION.fetch_add(1, Ordering::SeqCst);
     let result = match journal {
         Some(j) => {
-            use std::io::Write as _;
-            let tmp = path.with_extension("json.tmp");
             let j = Journal { boot_time: boot_time(), ..j.clone() };
-            serde_json::to_vec(&j).map_err(std::io::Error::other).and_then(|bytes| {
-                let mut file = std::fs::File::create(&tmp)?;
-                file.write_all(&bytes)?;
-                // On disk before the rename, so a power cut leaves the old
-                // file or the new one, never an empty one.
-                file.sync_all()?;
-                std::fs::rename(&tmp, &path)
-            })
+            serde_json::to_vec(&j).map_err(std::io::Error::other).and_then(|bytes| write_private(&path, &bytes))
         }
         None => match std::fs::remove_file(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -304,10 +348,11 @@ fn wait_confirmed(confirmations: Vec<Receiver<bool>>) -> bool {
 }
 
 /// Starts a program without waiting for it; a thread reaps it.
-fn spawn(args: &[String]) {
+fn spawn(args: &[String], env: &[(String, String)]) {
     let Some((program, rest)) = args.split_first() else { return };
     let child = std::process::Command::new(program)
         .args(rest)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -382,6 +427,9 @@ struct Daemon {
     enable_when_scanned: bool,
     /// Every app running at startup has been reported to the reactor.
     listed: bool,
+    /// Commands the reactor handed over (from callbacks), run after the
+    /// current message.
+    queued: Vec<Command>,
     /// The state file of the previous run, used once every app is scanned.
     journal: Option<Journal>,
 }
@@ -389,6 +437,7 @@ struct Daemon {
 impl Daemon {
     fn run(mut self, rx: Receiver<Msg>) {
         REACTOR_RUNNING.store(true, Ordering::Relaxed);
+        load_hints(&mut self.reactor);
         let _ = self.reload_config();
         self.enable_when_scanned = self.reactor.tiling.config.start_enabled;
         for msg in rx {
@@ -400,7 +449,7 @@ impl Daemon {
                 }
                 Msg::Hotkey(commands, pressed) => {
                     for command in &commands {
-                        if let Err(e) = self.run_command(command, pressed) {
+                        if let Err(e) = self.run_command(command, pressed, None) {
                             log!("key binding {command:?}: {e}");
                             break;
                         }
@@ -410,11 +459,24 @@ impl Daemon {
                 Msg::ConfigChanged => {
                     let _ = self.reload_config();
                 }
+                Msg::MenuPick(pick) => self.menu_pick(&pick),
                 Msg::StartupListed => {
                     self.listed = true;
                     self.maybe_start();
                 }
                 Msg::Request(request, reply) => self.request(request, reply),
+            }
+            // Commands callbacks handed over; bounded in case they queue more.
+            for _ in 0..8 {
+                let queued = std::mem::take(&mut self.queued);
+                if queued.is_empty() {
+                    break;
+                }
+                for c in queued {
+                    if let Err(e) = self.run_command(&c, Instant::now(), None) {
+                        log!("callback {c:?}: {e}");
+                    }
+                }
             }
         }
     }
@@ -434,7 +496,7 @@ impl Daemon {
         let journal = self.journal.take();
         if std::mem::take(&mut self.enable_when_scanned) {
             self.reactor.tiling.restore_from = journal.clone();
-            match self.run_command(&Command::Enable(command::Toggle::On), Instant::now()) {
+            match self.run_command(&Command::Enable(command::Toggle::On), Instant::now(), None) {
                 Ok(()) => return,
                 Err(e) => log!("start-enabled is set, but tiling stays off: {e}"),
             }
@@ -443,6 +505,35 @@ impl Daemon {
         if journal.is_some() {
             let fx = self.reactor.recover(journal.as_ref(), false);
             self.apply(fx, None);
+        }
+    }
+
+    /// A menu bar pick: a command, or opening the config, or quitting.
+    fn menu_pick(&mut self, pick: &str) {
+        match pick {
+            "quit" => self.shutdown("menu bar"),
+            _ if pick.starts_with(fract_macos::menubar::WORKSPACE_PICK) => {
+                let name = pick[fract_macos::menubar::WORKSPACE_PICK.len()..].to_string();
+                let c = Command::Workspace(command::WorkspaceTarget::Name(name));
+                if let Err(e) = self.run_command(&c, Instant::now(), None) {
+                    log!("menu {pick:?}: {e}");
+                }
+            }
+            "open-config" => {
+                if !self.config_path.exists() {
+                    if let Some(dir) = self.config_path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let starter = "# Fract config. Settings left out keep the built-in values;\n\
+                                   # see the repository's config/default-config.toml.\nconfig-version = 1\n";
+                    let _ = std::fs::write(&self.config_path, starter);
+                }
+                spawn(&["/usr/bin/open".into(), "-t".into(), self.config_path.display().to_string()], &[]);
+            }
+            line => match command::parse(line).and_then(|c| self.run_command(&c, Instant::now(), None)) {
+                Ok(()) => {}
+                Err(e) => log!("menu {line:?}: {e}"),
+            },
         }
     }
 
@@ -496,7 +587,7 @@ impl Daemon {
         confirmations
     }
 
-    fn run_command(&mut self, command: &Command, issued: Instant) -> Result<(), String> {
+    fn run_command(&mut self, command: &Command, issued: Instant, target: Option<WindowId>) -> Result<(), String> {
         if *command == Command::ReloadConfig {
             return self.reload_config();
         }
@@ -505,7 +596,7 @@ impl Daemon {
             let fx = self.reactor.handle(Input::OtherManager(processes::other_window_manager().map(String::from)));
             self.apply(fx, None);
         }
-        let (result, fx) = self.reactor.run(command);
+        let (result, fx) = self.reactor.run_on(command, Instant::now(), target);
         if self.timing {
             log!("timing: {command:?} took {:.3} ms in Fract", issued.elapsed().as_secs_f64() * 1000.0);
         }
@@ -560,10 +651,12 @@ impl Daemon {
             }
             Request::Run { args } => {
                 let words: Vec<&str> = args.iter().map(String::as_str).collect();
-                let line = match command::parse_words(&words).and_then(|c| self.run_command(&c, Instant::now())) {
-                    Ok(()) => ok_line(serde_json::Value::Null),
-                    Err(e) => error_line(&e),
-                };
+                let parsed = command::parse_targeted(&words);
+                let line =
+                    match parsed.and_then(|(c, target)| self.run_command(&c, Instant::now(), target.map(WindowId))) {
+                        Ok(()) => ok_line(serde_json::Value::Null),
+                        Err(e) => error_line(&e),
+                    };
                 let _ = reply.send(line);
             }
             Request::DebugWindow { window_id } => {
@@ -654,9 +747,15 @@ impl Daemon {
                     self.send(pid, AppCommand::SetFrames { frames, issued, done: None });
                 }
                 Effect::SaveState(journal) => write_journal(journal.as_ref()),
+                Effect::SaveHints(store) => write_hints(&store),
                 Effect::MoveMouse { x, y, unless_inside } => display::move_mouse(x, y, unless_inside),
-                Effect::Spawn(args) => spawn(&args),
+                Effect::Spawn { args, env } => spawn(&args, &env),
+                Effect::SetWindowFlag { pid, native_id, attribute, value } => {
+                    self.send(pid, AppCommand::SetFlag { native_id, attribute, value });
+                }
+                Effect::MenuBar(state) => fract_macos::menubar::show(state),
                 Effect::BindingsPaused(paused) => tap::set_paused(paused),
+                Effect::RunCommand(c) => self.queued.push(c),
                 Effect::WakeAfter(after) => {
                     let sink = self.sink.clone();
                     let _ = thread::Builder::new().name("wake".into()).spawn(move || {

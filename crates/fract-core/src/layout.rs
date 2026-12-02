@@ -220,6 +220,10 @@ pub enum Amount {
     By(f64),
     /// Make it this many points.
     To(f64),
+    /// Grow or shrink by this share of the container (10 for 10%).
+    ByPercent(f64),
+    /// Make it this share of the container (50 for half).
+    ToPercent(f64),
 }
 
 /// A path from the root: child indexes, one per level.
@@ -710,6 +714,8 @@ impl Layout {
         let wanted = match amount {
             Amount::By(d) => current + d,
             Amount::To(v) => v,
+            Amount::ByPercent(p) => current + length * p / 100.0,
+            Amount::ToPercent(p) => length * p / 100.0,
         };
         // Keep every window at least MIN_SIZE long.
         let others_min = MIN_SIZE * (n - 1.0);
@@ -1003,6 +1009,10 @@ mod tests {
         assert!(!l.resize(w(1), Dimension::Height, Amount::By(10.0), SCREEN, NO_GAPS), "no column to resize in");
         l.balance();
         assert_eq!(frame(&l, 1).width, 400.0);
+        assert!(l.resize(w(1), Dimension::Width, Amount::ToPercent(50.0), SCREEN, NO_GAPS));
+        assert_eq!(frame(&l, 1).width, 600.0);
+        assert!(l.resize(w(1), Dimension::Width, Amount::ByPercent(-25.0), SCREEN, NO_GAPS));
+        assert_eq!(frame(&l, 1).width, 300.0);
     }
 
     #[test]

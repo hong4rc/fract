@@ -208,6 +208,7 @@ impl Model {
             focused: self.focused_window() == Some(w.id),
             role: w.info.role.clone(),
             subrole: w.info.subrole.clone(),
+            workspace: None,
         }
     }
 
@@ -225,6 +226,7 @@ impl Model {
         Tree {
             enabled: false,
             mode: "main".into(),
+            modes: Vec::new(),
             focused_workspace: None,
             monitors: Vec::new(),
             workspaces: Vec::new(),

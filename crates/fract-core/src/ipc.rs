@@ -95,6 +95,9 @@ pub struct WindowView {
     pub focused: bool,
     pub role: Option<String>,
     pub subrole: Option<String>,
+    /// The workspace it belongs to, while tiling is on.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -112,6 +115,9 @@ pub struct Tree {
     /// Fract is managing (tiling) windows.
     pub enabled: bool,
     pub mode: String,
+    /// Every binding mode in the config.
+    #[serde(default)]
+    pub modes: Vec<String>,
     pub focused_workspace: Option<String>,
     pub monitors: Vec<MonitorView>,
     /// While enabled: every workspace with its tree and floating windows.

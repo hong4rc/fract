@@ -11,7 +11,7 @@ use fract_core::tiling::Screen;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSScreen};
+use objc2_app_kit::{NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSEventType, NSScreen};
 use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNumber, NSString};
 
 use crate::app_thread::Sink;
@@ -98,8 +98,14 @@ pub fn observe(sink: Sink, mtm: MainThreadMarker) -> Observers {
         }
     };
     let lock_tokens = [lock("com.apple.screenIsLocked", true), lock("com.apple.screenIsUnlocked", false)];
-    let mouse_block = RcBlock::new(move |_: NonNull<NSEvent>| sink(Input::MouseUp));
-    let mouse = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseUp, &mouse_block);
+    let mouse_block = RcBlock::new(move |event: NonNull<NSEvent>| {
+        let down = unsafe { event.as_ref() }.r#type() == NSEventType::LeftMouseDown;
+        sink(if down { Input::MouseDown } else { Input::MouseUp });
+    });
+    let mouse = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+        NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp,
+        &mouse_block,
+    );
     if mouse.is_none() {
         log!("cannot observe mouse-up events; dragged windows snap back only on the next layout change");
     }

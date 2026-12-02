@@ -20,7 +20,7 @@ pub fn run(args: &[String]) -> i32 {
         "list-windows" => Request::ListWindows,
         "tree" => Request::Tree,
         "subscribe" => Request::Subscribe,
-        "list-workspaces" | "list-monitors" => Request::Tree,
+        "list-workspaces" | "list-monitors" | "list-modes" => Request::Tree,
         "quit" => Request::Quit,
         "audit" => return audit(),
         "recover" => return crate::tools::recover(),
@@ -58,10 +58,15 @@ pub fn run(args: &[String]) -> i32 {
     let data = if args.iter().any(|a| a == "--redact") { redact(data, "") } else { data };
     match request {
         Request::ListApps if !json => print_apps(&decode(data)),
-        Request::ListWindows if !json => print_windows(&decode(data)),
+        Request::ListWindows => return list_windows(&mut conn, data, args, json),
         Request::Run { .. } | Request::Quit => {}
         Request::Tree if args[0] == "list-workspaces" => print_workspaces(&data, args, json),
         Request::Tree if args[0] == "list-monitors" => print_monitors(&data, json),
+        Request::Tree if args[0] == "list-modes" => {
+            for m in data["modes"].as_array().into_iter().flatten().filter_map(|m| m.as_str()) {
+                println!("{}{m}", if data["mode"] == m { "* " } else { "  " });
+            }
+        }
         _ => println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default()),
     }
     0
@@ -196,12 +201,113 @@ fn cut(text: &str, width: usize) -> String {
     }
 }
 
-/// `list-workspaces [--focused] [--json]`: names, one per line, as
-/// AeroSpace prints them; the focused one marked.
+/// The value after `--name` in the arguments.
+fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+/// Fills AeroSpace-style `%{name}` placeholders; `%{tab}` and `%{newline}`
+/// give those characters.
+fn format_line(format: &str, field: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = format;
+    while let Some(start) = rest.find("%{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..end];
+        match name {
+            "tab" => out.push('\t'),
+            "newline" => out.push('\n'),
+            _ => out.push_str(&field(name).unwrap_or_default()),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `list-windows [--workspace <name>|focused] [--format <text>] [--json]`.
+fn list_windows(conn: &mut Connection, data: Value, args: &[String], json: bool) -> i32 {
+    let mut windows: Vec<WindowView> = decode(data);
+    for flag in ["--workspace", "--format"] {
+        if args.iter().any(|a| a == flag) && option(args, flag).is_none() {
+            eprintln!("fract: {flag} needs a value");
+            return 2;
+        }
+    }
+    if let Some(ws) = option(args, "--workspace") {
+        let wanted = if ws == "focused" {
+            match conn.ask(&Request::Tree) {
+                Ok(tree) => tree["focused-workspace"].as_str().map(String::from),
+                Err(code) => return code,
+            }
+        } else {
+            Some(ws.to_string())
+        };
+        windows.retain(|w| w.workspace.is_some() && w.workspace == wanted);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&windows).unwrap_or_default());
+    } else if let Some(format) = option(args, "--format") {
+        for w in &windows {
+            println!(
+                "{}",
+                format_line(format, |name| match name {
+                    "window-id" => Some(w.id.0.to_string()),
+                    "window-title" => Some(w.title.clone()),
+                    "app-name" => Some(w.app.clone()),
+                    "app-pid" => Some(w.pid.to_string()),
+                    "workspace" => w.workspace.clone(),
+                    "class" => Some(format!("{:?}", w.class).to_lowercase()),
+                    _ => None,
+                })
+            );
+        }
+    } else {
+        print_windows(&windows);
+    }
+    0
+}
+
+/// `list-workspaces [--focused] [--visible] [--empty yes|no] [--format <text>]
+/// [--json]`: the focused one marked with *, shown ones with +.
 fn print_workspaces(tree: &Value, args: &[String], json: bool) {
     let all: Vec<WorkspaceView> = decode(tree["workspaces"].clone());
     let focused_only = args.iter().any(|a| a == "--focused");
-    let shown: Vec<&WorkspaceView> = all.iter().filter(|w| !focused_only || w.focused).collect();
+    let visible_only = args.iter().any(|a| a == "--visible");
+    let empty = option(args, "--empty");
+    let shown: Vec<&WorkspaceView> = all
+        .iter()
+        .filter(|w| !focused_only || w.focused)
+        .filter(|w| !visible_only || w.visible)
+        .filter(|w| {
+            let n = w.floating.len() + count_windows(&w.layout);
+            match empty {
+                Some("yes") => n == 0,
+                Some("no") => n > 0,
+                _ => true,
+            }
+        })
+        .collect();
+    if let Some(format) = option(args, "--format") {
+        for w in &shown {
+            println!(
+                "{}",
+                format_line(format, |name| match name {
+                    "workspace" => Some(w.name.clone()),
+                    "workspace-is-focused" => Some(w.focused.to_string()),
+                    "workspace-is-visible" => Some(w.visible.to_string()),
+                    "window-count" => Some((w.floating.len() + count_windows(&w.layout)).to_string()),
+                    _ => None,
+                })
+            );
+        }
+        return;
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&shown).unwrap_or_default());
         return;
@@ -351,6 +457,21 @@ fn audit() -> i32 {
         );
     }
     i32::from(!ghosts.is_empty() || !missed.is_empty())
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::format_line;
+
+    #[test]
+    fn placeholders_are_filled_like_aerospace() {
+        let line = format_line("%{window-id}%{tab}%{window-title} %{nope}|%{unclosed", |n| match n {
+            "window-id" => Some("7".into()),
+            "window-title" => Some("Inbox".into()),
+            _ => None,
+        });
+        assert_eq!(line, "7\tInbox |%{unclosed");
+    }
 }
 
 #[cfg(test)]

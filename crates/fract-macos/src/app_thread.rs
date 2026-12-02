@@ -56,6 +56,12 @@ pub enum Command {
     },
     Focus(u32),
     Close(u32),
+    /// Set a true-or-false attribute of a window (AXFullScreen, AXMinimized).
+    SetFlag {
+        native_id: u32,
+        attribute: String,
+        value: bool,
+    },
     /// Dump every attribute of one window, merge it into `extra` under
     /// `attributes`, and send the reply line.
     Dump {
@@ -177,6 +183,15 @@ fn watch(info: AppInfo, sink: Sink, rx: Receiver<Command>, safety_rescan: Durati
                     rescan = true;
                 }
                 Ok(Command::Focus(native_id)) => w.focus(native_id),
+                Ok(Command::SetFlag { native_id, attribute, value }) => {
+                    if let Some(win) = w.elements.get(&native_id) {
+                        let err = ax::set_bool(win, &attribute, value);
+                        if err != objc2_application_services::AXError::Success {
+                            log!("{} ({}): setting {attribute} on window {native_id}: {err:?}", w.name, w.pid);
+                        }
+                    }
+                    rescan = true;
+                }
                 Ok(Command::Close(native_id)) => {
                     w.close(native_id);
                     rescan = true;

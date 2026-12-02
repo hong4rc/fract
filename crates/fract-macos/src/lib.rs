@@ -8,12 +8,14 @@
 //! - [`display`]: the usable screen area, screen changes and mouse-up.
 //! - [`tap`]: key bindings through an event tap.
 //! - [`processes`]: finds other window managers in the process table.
+//! - [`menubar`]: the menu bar item showing the focused workspace.
 //! - [`log`]: the daemon log.
 
 pub mod app_thread;
 pub mod ax;
 pub mod display;
 pub mod log;
+pub mod menubar;
 pub mod processes;
 pub mod tap;
 pub mod window_list;

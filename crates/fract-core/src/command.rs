@@ -96,7 +96,18 @@ pub enum Command {
     BalanceSizes,
     FlattenWorkspaceTree,
     Workspace(WorkspaceTarget),
+    /// `workspace <name> --auto-back-and-forth`: to the previous workspace
+    /// when `<name>` is the focused one already.
+    WorkspaceAutoBackAndForth(String),
     WorkspaceBackAndForth,
+    /// Bring a workspace to the focused monitor (from another monitor or
+    /// from hiding).
+    SummonWorkspace(String),
+    /// Focus the window focused before the current one.
+    FocusBackAndForth,
+    /// macOS's own fullscreen (a separate Space) and minimize.
+    MacosNativeFullscreen(Toggle),
+    MacosNativeMinimize,
     MoveNodeToWorkspace {
         target: WorkspaceTarget,
         focus_follows_window: bool,
@@ -106,6 +117,12 @@ pub enum Command {
     MoveWorkspaceToMonitor(MonitorTarget),
     /// Switch the key bindings to another binding mode.
     Mode(String),
+    /// Run what a key is bound to, as if it were pressed:
+    /// `trigger-binding alt-1 [--mode service]`.
+    TriggerBinding {
+        key: String,
+        mode: Option<String>,
+    },
     /// Show the window on every workspace (Fract only).
     Sticky(Toggle),
     /// Send the focused window to the scratchpad, or bring the scratchpad
@@ -126,7 +143,7 @@ window commands (also usable in key bindings and window rules):
   move left|down|up|right        move the focused window in the tree
   swap left|down|up|right        swap places with the window in that direction
   join-with left|down|up|right   put the window and its neighbour in a new container
-  resize width|height|smart [+|-]<points>
+  resize width|height|smart [+|-]<points>|[+|-]<percent>%
                                  grow, shrink or set the window's size
   layout <tiles|accordion|horizontal|vertical|h_tiles|v_tiles|h_accordion|v_accordion|floating|tiling>...
                                  change the container layout or float the window;
@@ -134,17 +151,23 @@ window commands (also usable in key bindings and window rules):
   fullscreen [on|off|toggle]     fill the screen without leaving the layout
   close                          close the focused window
   close-all-windows-but-current  close the other windows of the workspace
+  macos-native-fullscreen [on|off|toggle]
+  macos-native-minimize
   balance-sizes                  give every window the same share
   flatten-workspace-tree         put every window back in one row
 workspaces and monitors:
-  workspace <name>|next|prev [--wrap-around]
+  workspace <name>|next|prev [--wrap-around] [--auto-back-and-forth]
   workspace-back-and-forth
+  summon-workspace <name>        bring a workspace to the focused monitor
+  focus-back-and-forth           focus the window focused before this one
   move-node-to-workspace <name>|next|prev [--focus-follows-window] [--wrap-around]
   focus-monitor left|down|up|right|next|prev|<number> [--wrap-around]
   move-node-to-monitor left|down|up|right|next|prev|<number> [--wrap-around]
   move-workspace-to-monitor next|prev|<number> [--wrap-around]
 other:
   mode <name>                    switch to another set of key bindings
+  trigger-binding <key> [--mode <name>]
+                                 run what a key is bound to, as if pressed
   sticky [on|off|toggle]         show the window on every workspace
   scratchpad                     send the window to the scratchpad, or bring it back
   move-mouse monitor-lazy-center|window-lazy-center
@@ -201,6 +224,29 @@ fn monitor_target(args: &[&str], name: &str, wrap: bool) -> Result<MonitorTarget
     }
 }
 
+/// Parses a command from the command line, where `--window-id <id>` makes
+/// it act on that window (a Fract window id from `fract list-windows`)
+/// instead of the focused one, as in AeroSpace.
+pub fn parse_targeted(words: &[&str]) -> Result<(Command, Option<u64>), String> {
+    if words.first() == Some(&"exec-and-forget") {
+        // Everything after it belongs to the shell command.
+        return Ok((parse_words(words)?, None));
+    }
+    let mut rest = Vec::with_capacity(words.len());
+    let mut target = None;
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        if *w == "--window-id" {
+            let id =
+                it.next().and_then(|v| v.parse().ok()).ok_or("--window-id needs a window id (fract list-windows)")?;
+            target = Some(id);
+        } else {
+            rest.push(*w);
+        }
+    }
+    Ok((parse_words(&rest)?, target))
+}
+
 /// Parses `focus left`, `resize smart -50` and so on.
 pub fn parse(line: &str) -> Result<Command, String> {
     let line = line.trim();
@@ -234,7 +280,13 @@ pub fn parse_words(words: &[&str]) -> Result<Command, String> {
                 other => return Err(format!("resize: expected width, height or smart, not {other:?}")),
             };
             let number = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite());
-            let amount = if let Some(n) = amount.strip_prefix('+').and_then(number) {
+            let amount = if let Some(p) = amount.strip_suffix('%') {
+                // resize width 50% / +10% / -10%: a share of the container.
+                let n = number(p.strip_prefix('+').unwrap_or(p))
+                    .filter(|n| (-100.0..=100.0).contains(n))
+                    .ok_or_else(|| format!("resize: {amount:?} is not a percentage"))?;
+                if p.starts_with('+') || p.starts_with('-') { Amount::ByPercent(n) } else { Amount::ToPercent(n) }
+            } else if let Some(n) = amount.strip_prefix('+').and_then(number) {
                 Amount::By(n)
             } else if amount.starts_with('-') {
                 Amount::By(number(amount).ok_or_else(|| format!("resize: {amount:?} is not a number"))?)
@@ -275,9 +327,21 @@ pub fn parse_words(words: &[&str]) -> Result<Command, String> {
         "reload-config" => no_args(&args, name).map(|_| Command::ReloadConfig)?,
         "workspace-back-and-forth" => no_args(&args, name).map(|_| Command::WorkspaceBackAndForth)?,
         "scratchpad" => no_args(&args, name).map(|_| Command::Scratchpad)?,
+        "focus-back-and-forth" => no_args(&args, name).map(|_| Command::FocusBackAndForth)?,
+        "macos-native-minimize" => no_args(&args, name).map(|_| Command::MacosNativeMinimize)?,
+        "macos-native-fullscreen" => Command::MacosNativeFullscreen(toggle(&args, name)?),
+        "summon-workspace" => match args[..] {
+            [ws] if !ws.starts_with('-') => Command::SummonWorkspace(ws.to_string()),
+            _ => return Err("usage: summon-workspace <name>".into()),
+        },
         "workspace" => {
             let wrap = take_flag(&mut args, "--wrap-around");
-            Command::Workspace(workspace_target(&args, name, wrap)?)
+            let auto = take_flag(&mut args, "--auto-back-and-forth");
+            match workspace_target(&args, name, wrap)? {
+                WorkspaceTarget::Name(n) if auto => Command::WorkspaceAutoBackAndForth(n),
+                _ if auto => return Err("workspace: --auto-back-and-forth needs a workspace name".into()),
+                target => Command::Workspace(target),
+            }
         }
         "move-node-to-workspace" => {
             let wrap = take_flag(&mut args, "--wrap-around");
@@ -291,6 +355,22 @@ pub fn parse_words(words: &[&str]) -> Result<Command, String> {
                 "focus-monitor" => Command::FocusMonitor(target),
                 "move-node-to-monitor" => Command::MoveNodeToMonitor(target),
                 _ => Command::MoveWorkspaceToMonitor(target),
+            }
+        }
+        "trigger-binding" => {
+            let mode = args.iter().position(|a| *a == "--mode").map(|i| {
+                let m = args.get(i + 1).map(|s| s.to_string());
+                args.drain(i..(i + 2).min(args.len()));
+                m
+            });
+            let mode = match mode {
+                Some(None) => return Err("trigger-binding: --mode needs a mode name".into()),
+                Some(Some(m)) => Some(m),
+                None => None,
+            };
+            match args[..] {
+                [key] => Command::TriggerBinding { key: key.to_string(), mode },
+                _ => return Err("usage: trigger-binding <key> [--mode <name>]".into()),
             }
         }
         "mode" => match args[..] {
@@ -349,6 +429,15 @@ mod tests {
         );
         assert_eq!(parse("focus-monitor 2").unwrap(), Command::FocusMonitor(MonitorTarget::Index(2)));
         assert_eq!(parse("mode service").unwrap(), Command::Mode("service".into()));
+        assert_eq!(parse("resize width 50%").unwrap(), Command::Resize(Dimension::Width, Amount::ToPercent(50.0)));
+        assert_eq!(parse("resize smart +10%").unwrap(), Command::Resize(Dimension::Smart, Amount::ByPercent(10.0)));
+        assert_eq!(parse("workspace 3 --auto-back-and-forth").unwrap(), Command::WorkspaceAutoBackAndForth("3".into()));
+        assert_eq!(parse("summon-workspace B").unwrap(), Command::SummonWorkspace("B".into()));
+        assert_eq!(
+            parse("trigger-binding esc --mode service").unwrap(),
+            Command::TriggerBinding { key: "esc".into(), mode: Some("service".into()) }
+        );
+        assert_eq!(parse("macos-native-fullscreen").unwrap(), Command::MacosNativeFullscreen(Toggle::Toggle));
         assert_eq!(parse("volume set 0").unwrap(), Command::Volume(Volume::Set(0)));
         assert_eq!(
             parse("exec-and-forget open -a 'Google Chrome'").unwrap(),
@@ -361,6 +450,15 @@ mod tests {
     }
 
     #[test]
+    fn a_window_id_targets_another_window() {
+        assert_eq!(parse_targeted(&["close", "--window-id", "12"]).unwrap(), (Command::Close, Some(12)));
+        assert_eq!(parse_targeted(&["layout", "floating"]).unwrap().1, None);
+        assert!(parse_targeted(&["close", "--window-id"]).unwrap_err().contains("window id"));
+        let (c, t) = parse_targeted(&["exec-and-forget", "tool", "--window-id", "3"]).unwrap();
+        assert_eq!((c, t), (Command::ExecAndForget("tool --window-id 3".into()), None));
+    }
+
+    #[test]
     fn errors_say_what_was_expected() {
         assert!(parse("focus sideways").unwrap_err().contains("left, down, up or right"));
         assert!(parse("resize smart lots").unwrap_err().contains("not a number"));
@@ -369,6 +467,7 @@ mod tests {
         assert!(parse("workspace").unwrap_err().contains("usage"));
         assert!(parse("workspace --bogus 1").unwrap_err().contains("usage"));
         assert!(parse("volume set 120").unwrap_err().contains("0 to 100"));
+        assert!(parse("resize width 150%").unwrap_err().contains("percentage"));
         assert!(parse("exec-and-forget").unwrap_err().contains("usage"));
         assert!(parse("teleport").unwrap_err().contains("unknown command"));
         assert!(parse("").is_err());

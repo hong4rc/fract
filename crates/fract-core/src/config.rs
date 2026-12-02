@@ -69,6 +69,19 @@ pub struct Config {
     pub on_focused_monitor_changed: Vec<Command>,
     /// Apps (bundle ids) that get every key, bindings or not, while in front.
     pub exclude_bindings_for_apps: Vec<String>,
+    /// A program and its arguments, started whenever the focused workspace
+    /// changes, with `FRACT_FOCUSED_WORKSPACE` and `FRACT_PREV_WORKSPACE` (and
+    /// AeroSpace's names for them, so status bar scripts keep working).
+    pub exec_on_workspace_change: Vec<String>,
+    /// Commands run when the focused window changes (move-mouse,
+    /// exec-and-forget).
+    pub on_focus_changed: Vec<Command>,
+    /// Commands run each time tiling starts.
+    pub after_startup_command: Vec<Command>,
+    /// Workspaces that exist even when empty (shown in the menu bar list).
+    pub persistent_workspaces: Vec<String>,
+    /// Show the focused workspace in the menu bar.
+    pub menu_bar: bool,
 }
 
 impl PartialEq for Config {
@@ -194,6 +207,11 @@ struct Raw {
     enable_normalization_opposite_orientation_for_nested_containers: Option<bool>,
     on_focused_monitor_changed: Option<OneOrMany>,
     exclude_bindings_for_apps: Option<Vec<String>>,
+    exec_on_workspace_change: Option<Vec<String>>,
+    on_focus_changed: Option<OneOrMany>,
+    after_startup_command: Option<OneOrMany>,
+    persistent_workspaces: Option<Vec<String>>,
+    menu_bar: Option<bool>,
     gaps: Option<RawGaps>,
     mode: Option<BTreeMap<String, RawMode>>,
     on_window_detected: Option<Vec<RawRule>>,
@@ -431,6 +449,27 @@ impl Config {
             None => Vec::new(),
         };
 
+        let exec_on_workspace_change =
+            user.exec_on_workspace_change.or(base.exec_on_workspace_change).unwrap_or_default();
+        let on_focus_changed = match user.on_focus_changed.or(base.on_focus_changed).map(OneOrMany::list) {
+            Some(list) if !list.is_empty() => commands("on-focus-changed", list)?,
+            _ => Vec::new(),
+        };
+        // Callbacks that move focus themselves would call themselves again.
+        if let Some(c) =
+            on_focus_changed.iter().find(|c| !matches!(c, Command::MoveMouse(_) | Command::ExecAndForget(_)))
+        {
+            return Err(format!("on-focus-changed: only move-mouse and exec-and-forget can run here, not {c:?}"));
+        }
+        let after_startup_command = match user.after_startup_command.or(base.after_startup_command).map(OneOrMany::list)
+        {
+            Some(list) if !list.is_empty() => commands("after-startup-command", list)?,
+            _ => Vec::new(),
+        };
+        if let Some(c) = after_startup_command.iter().find(|c| matches!(c, Command::Enable(_))) {
+            return Err(format!("after-startup-command: {c:?} would switch tiling from inside its own start"));
+        }
+
         Ok(Config {
             start_enabled: user.start_enabled.or(base.start_enabled).unwrap_or(false),
             key_mapping,
@@ -445,19 +484,21 @@ impl Config {
                 .exclude_bindings_for_apps
                 .or(base.exclude_bindings_for_apps)
                 .unwrap_or_default(),
+            exec_on_workspace_change,
+            on_focus_changed,
+            after_startup_command,
+            persistent_workspaces: user.persistent_workspaces.or(base.persistent_workspaces).unwrap_or_default(),
+            menu_bar: user.menu_bar.or(base.menu_bar).unwrap_or(true),
         })
     }
 }
 
 /// AeroSpace settings Fract does not have, with what to do instead.
 const AEROSPACE_UNSUPPORTED: &[(&str, &str)] = &[
-    ("after-startup-command", "not supported; use exec-and-forget in a binding"),
-    ("after-login-command", "not supported"),
+    ("after-login-command", "not supported; use after-startup-command"),
     ("start-at-login", "use: fract service install"),
     ("automatically-unhide-macos-hidden-apps", "not supported; hidden apps stay hidden"),
-    ("exec-on-workspace-change", "not supported yet"),
-    ("on-focus-changed", "not supported yet"),
-    ("persistent-workspaces", "not needed: every workspace named in a binding exists"),
+    ("auto-reload-config", "not needed: Fract always reloads its config when the file changes"),
 ];
 
 /// Converts an AeroSpace config to a Fract config. Returns the new file and
@@ -600,6 +641,23 @@ mod tests {
             Config::parse("[[on-window-detected]]\nif.app-has-other-windows = true\nrun = 'layout floating'").unwrap();
         assert!(first_window.rules[0].matches(None, "Mail", "Event", true));
         assert!(!first_window.rules[0].matches(None, "Mail", "Inbox", false));
+    }
+
+    #[test]
+    fn callbacks_and_persistent_workspaces_parse() {
+        let c = Config::parse(
+            "exec-on-workspace-change = ['/bin/bash', '-c', 'sketchybar --trigger aerospace_workspace_change']\n\
+             on-focus-changed = ['move-mouse window-lazy-center']\n\
+             after-startup-command = ['workspace 1']\npersistent-workspaces = ['1', '2', 'M']\nmenu-bar = false\n",
+        )
+        .unwrap();
+        assert_eq!(c.exec_on_workspace_change.len(), 3);
+        assert_eq!(c.on_focus_changed.len(), 1);
+        assert_eq!(c.after_startup_command.len(), 1);
+        assert_eq!(c.persistent_workspaces, vec!["1", "2", "M"]);
+        assert!(!c.menu_bar);
+        assert!(Config::builtin().menu_bar);
+        assert!(Config::parse("on-focus-changed = ['focus left']").unwrap_err().contains("only move-mouse"));
     }
 
     #[test]

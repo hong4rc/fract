@@ -173,6 +173,35 @@ pub fn doctor() -> i32 {
             "the daemon is not running (start it: open -g Fract.app --args daemon, or fract service install)".into(),
         ),
     }
+    if let Ok(tree) = Connection::open_quiet().and_then(|mut c| c.ask(&Request::Tree).map_err(|_| ())) {
+        let monitors: Vec<fract_core::ipc::MonitorView> =
+            serde_json::from_value(tree["monitors"].clone()).unwrap_or_default();
+        // Hidden windows wait just past a bottom corner; a monitor touching
+        // both bottom corners of another would show them.
+        let covered = |x: f64, y: f64, own: u32| {
+            monitors
+                .iter()
+                .any(|m| m.id != own && x >= m.frame.x && x < m.frame.right() && y >= m.frame.y && y < m.frame.bottom())
+        };
+        let mut clash = false;
+        for m in &monitors {
+            let v = m.visible;
+            if covered(v.right() + 1.0, v.bottom() + 1.0, m.id) && covered(v.x - 1.0, v.bottom() + 1.0, m.id) {
+                line(
+                    false,
+                    format!(
+                        "monitor {}: other monitors touch both its bottom corners, so hidden windows may peek out; \
+                         move a monitor in System Settings > Displays > Arrange",
+                        m.name
+                    ),
+                );
+                clash = true;
+            }
+        }
+        if monitors.len() > 1 && !clash {
+            line(true, format!("{} monitors; hidden windows have a free corner on each", monitors.len()));
+        }
+    }
     line(
         paths::launch_agent().exists(),
         format!(

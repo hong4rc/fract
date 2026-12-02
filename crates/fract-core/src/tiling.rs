@@ -23,7 +23,7 @@ use crate::classify::Class;
 use crate::command::{Command, LayoutArg, MonitorTarget, MouseTarget, Volume, WorkspaceTarget};
 use crate::config::{Config, MonitorPattern};
 use crate::ipc::{Event, MonitorView, WorkspaceView};
-use crate::layout::{ContainerLayout, Direction, Layout, Orientation, SavedNode};
+use crate::layout::{Amount, ContainerLayout, Dimension, Direction, Layout, Orientation, SavedNode};
 use crate::model::{Model, Rect, Window, WindowId};
 use crate::reactor::Effect;
 
@@ -40,8 +40,72 @@ const PENDING_FOCUS_TIMEOUT: Duration = Duration::from_millis(500);
 /// which is why its users float every browser window and fix it in scripts).
 const TITLE_WAIT: Duration = Duration::from_millis(1500);
 
+/// How long a switch to a hidden workspace caused by macOS focus waits, in
+/// case it is macOS reacting to the frontmost app quitting (its quit can be
+/// reported after the next app's activation).
+const SHOW_DELAY: Duration = Duration::from_millis(100);
+
+/// How long after the mouse button is released the window's frame is read,
+/// so the app's last move report is in.
+const DRAG_SETTLE: Duration = Duration::from_millis(150);
+
 /// The hidden workspace that holds scratchpad windows.
 pub const SCRATCHPAD: &str = "scratchpad";
+
+/// What the menu bar shows: the focused workspace (and the binding mode when
+/// it is not the main one), and the workspaces to pick from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuState {
+    pub enabled: bool,
+    pub workspace: String,
+    pub mode: String,
+    pub workspaces: Vec<MenuWorkspace>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuWorkspace {
+    pub name: String,
+    pub focused: bool,
+    pub visible: bool,
+    pub windows: usize,
+}
+
+/// A window's workspace, remembered by app and title, so windows find their
+/// workspaces again after the Mac restarts (process ids do not survive that).
+/// The title is kept only as a hash: the file never holds mail subjects,
+/// document names or private browsing titles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SessionHint {
+    pub bundle_id: String,
+    pub title_hash: u64,
+    pub workspace: String,
+    /// Higher is more recent; the oldest hints are dropped first.
+    pub seq: u64,
+}
+
+/// The hints file (`hints.json`), kept apart from the state file: merged
+/// rather than rebuilt, so apps quitting at logout do not erase it, and not
+/// deleted when tiling stops.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HintStore {
+    /// The boot the hints were written in (filled in by the daemon).
+    pub boot_time: Option<u64>,
+    pub hints: Vec<SessionHint>,
+}
+
+/// How many hints are kept.
+const MAX_HINTS: usize = 300;
+
+/// How often the hints file is written at most while tiling runs.
+const HINTS_EVERY: Duration = Duration::from_secs(60);
+
+/// A stable 64-bit hash of a title (FNV-1a), so hints match titles without
+/// storing them.
+pub fn title_hash(title: &str) -> u64 {
+    title.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
 
 /// A screen as macOS reports it, in Accessibility coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,6 +239,20 @@ pub struct Tiling {
     /// A focus change Fract asked for (`None`: "no window", after switching to
     /// an empty workspace), and when.
     pending_focus: Option<(Option<WindowId>, Instant)>,
+    /// The window macOS had focused before the input being handled (set by
+    /// the reactor), to tell when the focused window closed.
+    pub mac_focus_before: Option<WindowId>,
+    /// macOS focused a window on a hidden workspace: shown after
+    /// `SHOW_DELAY` unless the app the owner was in quits meanwhile (then
+    /// it was macOS's reaction to the quit). With the window focused before.
+    deferred_show: Option<(WindowId, Option<WindowId>, Instant)>,
+    /// The focused window and its frame when the mouse button went down.
+    press: Option<(WindowId, Rect)>,
+    /// A button release to look at once the app has reported the window's
+    /// final frame: the window, its frame at the press, when released.
+    pending_drag: Option<(WindowId, Rect, Instant)>,
+    /// The focused window was closed (or its app quit) on this workspace.
+    closed_focus: Option<String>,
     frames: HashMap<WindowId, FrameState>,
     /// Where floating windows were before they were parked.
     saved: HashMap<WindowId, Rect>,
@@ -192,6 +270,16 @@ pub struct Tiling {
     waiting_for_title: HashMap<WindowId, Instant>,
     /// A wake-up already asked for, so the waiting windows are placed in time.
     wake_at: Option<Instant>,
+    /// Recently focused windows, most recent first (for focus-back-and-forth).
+    history: Vec<WindowId>,
+    /// Commands from callbacks (on-focus-changed, after-startup-command),
+    /// run by the reactor once the current input is handled.
+    pub callbacks: Vec<Command>,
+    /// Workspaces by app and title from before a restart of the Mac.
+    session_hints: HashMap<(String, u64), String>,
+    /// All remembered hints (loaded and saved by the daemon).
+    pub hint_store: HintStore,
+    hints_saved_at: Option<Instant>,
     last_journal: Option<Option<Journal>>,
     last_views: Option<Vec<WorkspaceView>>,
 }
@@ -236,6 +324,11 @@ impl Tiling {
             previous_workspace: None,
             mode: "main".into(),
             pending_focus: None,
+            mac_focus_before: None,
+            deferred_show: None,
+            press: None,
+            pending_drag: None,
+            closed_focus: None,
             frames: HashMap::new(),
             saved: HashMap::new(),
             sticky: HashSet::new(),
@@ -245,6 +338,11 @@ impl Tiling {
             now: Instant::now(),
             waiting_for_title: HashMap::new(),
             wake_at: None,
+            history: Vec::new(),
+            callbacks: Vec::new(),
+            session_hints: HashMap::new(),
+            hint_store: HintStore::default(),
+            hints_saved_at: None,
             last_journal: None,
             last_views: None,
         }
@@ -352,7 +450,8 @@ impl Tiling {
 
     /// Drops workspaces that are empty and not shown.
     fn collect_garbage(&mut self) {
-        let keep: HashSet<String> = self.monitors.iter().map(|m| m.workspace.clone()).collect();
+        let mut keep: HashSet<String> = self.monitors.iter().map(|m| m.workspace.clone()).collect();
+        keep.extend(self.config.persistent_workspaces.iter().cloned());
         let focused = self.focused_workspace.clone();
         self.workspaces.retain(|name, w| !w.is_empty() || keep.contains(name) || *name == focused);
     }
@@ -377,9 +476,14 @@ impl Tiling {
         if let Some(journal) = self.restore_from.take() {
             self.restore(model, &journal);
         }
+        for ws in self.config.persistent_workspaces.clone() {
+            self.workspace_mut(&ws);
+        }
         self.starting = true;
         self.sync(model);
         self.starting = false;
+        self.session_hints.clear();
+        self.callbacks.extend(self.config.after_startup_command.iter().cloned());
         if let Some(id) = model.focused_window().filter(|id| self.home.contains_key(id)) {
             let ws = self.home[&id].clone();
             // A restored layout can put the focused window on a hidden
@@ -387,9 +491,63 @@ impl Tiling {
             self.show(&ws, fx);
             self.focused_workspace = ws.clone();
             self.workspace_mut(&ws).touch(id);
+            self.history = vec![id];
         }
         self.apply(model, true, fx);
         fx.push(self.hotkeys());
+    }
+
+    /// After a restart of the Mac: the next start puts windows on the
+    /// workspaces the hints remember.
+    pub fn use_hints_at_next_start(&mut self) {
+        let mut hints: Vec<&SessionHint> = self.hint_store.hints.iter().collect();
+        hints.sort_by_key(|h| h.seq); // the most recent wins
+        self.session_hints =
+            hints.into_iter().map(|h| ((h.bundle_id.clone(), h.title_hash), h.workspace.clone())).collect();
+    }
+
+    /// Takes every managed window's workspace into the hint store. Returns
+    /// true when anything changed.
+    fn record_hints(&mut self, model: &Model) -> bool {
+        let mut changed = false;
+        let mut seq = self.hint_store.hints.iter().map(|h| h.seq).max().unwrap_or(0);
+        for (id, ws) in &self.home {
+            if ws == SCRATCHPAD {
+                continue;
+            }
+            let Some(w) = model.windows.get(id) else { continue };
+            let Some(bundle_id) = model.apps.get(&w.pid).and_then(|a| a.info.bundle_id.clone()) else { continue };
+            if w.info.title.is_empty() {
+                continue;
+            }
+            let hash = title_hash(&w.info.title);
+            match self.hint_store.hints.iter_mut().find(|h| h.bundle_id == bundle_id && h.title_hash == hash) {
+                Some(h) if h.workspace == *ws => {}
+                Some(h) => {
+                    seq += 1;
+                    (h.workspace, h.seq) = (ws.clone(), seq);
+                    changed = true;
+                }
+                None => {
+                    seq += 1;
+                    self.hint_store.hints.push(SessionHint { bundle_id, title_hash: hash, workspace: ws.clone(), seq });
+                    changed = true;
+                }
+            }
+        }
+        if self.hint_store.hints.len() > MAX_HINTS {
+            self.hint_store.hints.sort_by_key(|h| std::cmp::Reverse(h.seq));
+            self.hint_store.hints.truncate(MAX_HINTS);
+        }
+        changed
+    }
+
+    fn save_hints(&mut self, model: &Model, force: bool, fx: &mut Vec<Effect>) {
+        let due = force || self.hints_saved_at.is_none_or(|at| self.now.duration_since(at) >= HINTS_EVERY);
+        if due && self.record_hints(model) {
+            self.hints_saved_at = Some(self.now);
+            fx.push(Effect::SaveHints(self.hint_store.clone()));
+        }
     }
 
     fn restore(&mut self, model: &mut Model, journal: &Journal) {
@@ -443,6 +601,7 @@ impl Tiling {
     /// Brings every parked window back onto a monitor, then forgets all
     /// workspaces. Used when tiling is switched off and when the daemon quits.
     pub fn stop(&mut self, model: &Model, fx: &mut Vec<Effect>) {
+        self.save_hints(model, true, fx);
         let mut writes: BTreeMap<i32, Vec<(u32, Rect)>> = BTreeMap::new();
         let main = self.monitors.iter().find(|m| m.main).or(self.monitors.first()).map(|m| m.screen.visible);
         // Decided by where each window really is, not by workspace: a window
@@ -491,6 +650,14 @@ impl Tiling {
         self.mode = "main".into();
         self.last_views = None;
         self.last_journal = Some(None);
+        self.callbacks.clear();
+        self.history.clear();
+        self.closed_focus = None;
+        self.deferred_show = None;
+        self.press = None;
+        self.pending_drag = None;
+        self.pending_focus = None;
+        self.waiting_for_title.clear();
         if !keep_state {
             // The daemon deletes the file only once the apps confirm the moves.
             fx.push(Effect::SaveState(None));
@@ -549,6 +716,13 @@ impl Tiling {
         {
             window.forced = Some(class);
         }
+        let hinted = || {
+            let key = (bundle.clone()?, title_hash(&title));
+            self.session_hints.get(&key).cloned()
+        };
+        if target.is_none() && at_start {
+            target = hinted();
+        }
         target.unwrap_or_else(|| {
             let on_monitor =
                 frame.and_then(|f| self.monitors.iter().find(|m| contains_point(&m.screen.frame, center(&f))));
@@ -571,6 +745,15 @@ impl Tiling {
         let gone: Vec<WindowId> = self.home.keys().filter(|id| !managed_set.contains(id)).copied().collect();
         for id in gone {
             let ws = self.home.remove(&id).expect("listed");
+            let deferred_prev = self.deferred_show.as_ref().is_some_and(|(_, prev, _)| *prev == Some(id));
+            if self.mac_focus_before == Some(id) || deferred_prev {
+                self.closed_focus = Some(ws.clone());
+                if deferred_prev {
+                    // That activation was macOS reacting to this quit.
+                    self.deferred_show = None;
+                }
+            }
+            self.history.retain(|w| *w != id);
             if let Some(w) = self.workspaces.get_mut(&ws) {
                 w.forget(id);
             }
@@ -671,7 +854,13 @@ impl Tiling {
     /// When a waiting window must be placed even if nothing else happens,
     /// and no wake-up for that time was asked for yet.
     pub fn wake_needed(&mut self) -> Option<Duration> {
-        let deadline = self.waiting_for_title.values().min().map(|since| *since + TITLE_WAIT)?;
+        let deadline = self
+            .waiting_for_title
+            .values()
+            .map(|since| *since + TITLE_WAIT)
+            .chain(self.deferred_show.map(|(_, _, at)| at + SHOW_DELAY))
+            .chain(self.pending_drag.map(|(_, _, at)| at + DRAG_SETTLE))
+            .min()?;
         if self.wake_at.is_some_and(|w| w <= deadline && w > self.now) {
             return None;
         }
@@ -689,6 +878,8 @@ impl Tiling {
             return false;
         }
         self.pending_focus = None;
+        // Whatever has focus now: even a window on a hidden workspace beats
+        // keyboard focus staying on a window no one can see.
         match model.focused_window() {
             Some(id) => self.adopt_focus(model, id, fx),
             None => false,
@@ -706,7 +897,25 @@ impl Tiling {
             }
             self.pending_focus = None;
         }
+        let hidden =
+            self.home.get(&id).is_some_and(|ws| ws != SCRATCHPAD && !self.visible(ws) && !self.sticky.contains(&id));
+        if hidden {
+            self.deferred_show = Some((id, before, self.now));
+            return false;
+        }
+        self.deferred_show = None;
         self.adopt_focus(model, id, fx)
+    }
+
+    /// Shows the workspace of a window macOS focused, once `SHOW_DELAY` has
+    /// passed without a quit explaining it.
+    pub fn process_deferred_show(&mut self, model: &Model, fx: &mut Vec<Effect>) -> bool {
+        let Some((id, _, at)) = self.deferred_show else { return false };
+        if self.now.duration_since(at) < SHOW_DELAY {
+            return false;
+        }
+        self.deferred_show = None;
+        if model.focused_window() == Some(id) { self.adopt_focus(model, id, fx) } else { false }
     }
 
     /// Makes a window macOS focused the current one: shows its workspace if
@@ -733,7 +942,20 @@ impl Tiling {
             self.set_focused_workspace(&ws, fx);
         }
         self.workspace_mut(&ws).touch(id);
+        self.remember_focus(id);
         changed
+    }
+
+    /// Records a focus change for focus-back-and-forth and runs the
+    /// on-focus-changed callbacks.
+    fn remember_focus(&mut self, id: WindowId) {
+        if self.history.first() == Some(&id) {
+            return;
+        }
+        self.history.retain(|w| *w != id);
+        self.history.insert(0, id);
+        self.history.truncate(16);
+        self.callbacks.extend(self.config.on_focus_changed.iter().cloned());
     }
 
     fn set_focused_workspace(&mut self, ws: &str, fx: &mut Vec<Effect>) {
@@ -746,6 +968,15 @@ impl Tiling {
             workspace: ws.to_string(),
             previous: self.previous_workspace.clone(),
         }));
+        if !self.config.exec_on_workspace_change.is_empty() {
+            let previous = self.previous_workspace.clone().unwrap_or_default();
+            let mut env = Vec::new();
+            for prefix in ["FRACT", "AEROSPACE"] {
+                env.push((format!("{prefix}_FOCUSED_WORKSPACE"), ws.to_string()));
+                env.push((format!("{prefix}_PREV_WORKSPACE"), previous.clone()));
+            }
+            fx.push(Effect::Spawn { args: self.config.exec_on_workspace_change.clone(), env });
+        }
         if old_monitor != self.focused_monitor() {
             for c in self.config.on_focused_monitor_changed.clone() {
                 if let Command::MoveMouse(target) = c {
@@ -770,6 +1001,26 @@ impl Tiling {
         self.workspaces.get(&self.focused_workspace).and_then(|w| w.recent(false))
     }
 
+    /// Where a window is (or is about to be): its layout target if it has
+    /// one, otherwise its reported frame if that is on a monitor. A window
+    /// still parked has no place yet.
+    fn where_window_goes(&self, model: &Model, id: WindowId) -> Option<Rect> {
+        self.frames
+            .get(&id)
+            .map(|s| s.target)
+            .filter(|t| self.on_screen(t))
+            .or_else(|| model.windows.get(&id).and_then(|w| w.info.frame).filter(|f| self.on_screen(f)))
+    }
+
+    /// The window to focus next on a workspace: the most recent one that can
+    /// be shown (not minimized, its app not hidden), other than `except`.
+    fn next_focus(&self, model: &Model, ws: &str, except: Option<WindowId>) -> Option<WindowId> {
+        let w = self.workspaces.get(ws)?;
+        let usable =
+            |id: &WindowId| Some(*id) != except && model.windows.get(id).is_some_and(|win| Tiling::movable(model, win));
+        w.mru.iter().copied().find(usable).or_else(|| w.windows().into_iter().find(usable))
+    }
+
     /// macOS has focus on a window Fract does not manage (a popup, or a new
     /// window still waiting for its title), so "the current window" would be
     /// a guess.
@@ -785,8 +1036,42 @@ impl Tiling {
             if let Some(ws) = self.home.get(&id).cloned() {
                 self.workspace_mut(&ws).touch(id);
             }
+            self.remember_focus(id);
         }
         self.pending_focus = Some((id, now));
+    }
+
+    /// After the focused window closed or its app quit: stay on the
+    /// workspace and focus its most recent window; if the workspace is now
+    /// empty, go back to the workspace before it. Whatever app macOS brings
+    /// forward on its own meanwhile is ignored. Returns true when another
+    /// workspace was shown.
+    pub fn after_close(&mut self, model: &Model, now: Instant, fx: &mut Vec<Effect>) -> bool {
+        let Some(ws) = self.closed_focus.take() else { return false };
+        if ws != self.focused_workspace || !self.visible(&ws) {
+            return false;
+        }
+        let next = self.next_focus(model, &ws, None);
+        let back = self
+            .previous_workspace
+            .clone()
+            .filter(|p| *p != ws && *p != SCRATCHPAD && self.workspaces.get(p).is_some_and(|w| !w.is_empty()));
+        let shown = match (next, back) {
+            (Some(n), _) => {
+                self.focus(model, Some(n), now, fx);
+                false
+            }
+            (None, Some(prev)) => {
+                self.switch_to(model, &prev, now, fx);
+                true
+            }
+            (None, None) => {
+                self.pending_focus = Some((None, now));
+                false
+            }
+        };
+        self.deferred_show = None;
+        shown
     }
 
     // ---- frames ------------------------------------------------------------
@@ -945,6 +1230,7 @@ impl Tiling {
     }
 
     fn save_journal(&mut self, model: &Model, fx: &mut Vec<Effect>) {
+        self.save_hints(model, false, fx);
         let journal = self.journal(model);
         if self.last_journal.as_ref() != Some(&Some(journal.clone())) {
             self.last_journal = Some(Some(journal.clone()));
@@ -952,7 +1238,133 @@ impl Tiling {
         }
     }
 
+    // ---- the mouse ---------------------------------------------------------
+
+    /// After the left mouse button is released: if the focused tiled window
+    /// was resized by dragging an edge, its share of the layout follows; if
+    /// it was dragged onto another tiled window, the two swap places (onto a
+    /// window on another monitor: it moves to that workspace). A floating
+    /// window dragged to another monitor joins the workspace shown there.
+    /// Returns true when the layout changed.
+    /// The left button went down: remember the focused window's frame, so
+    /// the release can tell a drag from a click.
+    pub fn mouse_down(&mut self, model: &Model) {
+        self.press = model.focused_window().and_then(|id| Some((id, model.windows.get(&id)?.info.frame?)));
+    }
+
+    /// The left button came up. Returns true when it may end a drag, which is
+    /// judged a moment later (`process_drag`); false for a plain repair.
+    pub fn mouse_released(&mut self) -> bool {
+        match self.press.take() {
+            Some((id, frame)) => {
+                self.pending_drag = Some((id, frame, self.now));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Once the release has settled: whether a drag happened, and if so the
+    /// layout follows it. `None` while still settling.
+    pub fn process_drag(&mut self, model: &Model, fx: &mut Vec<Effect>) -> Option<bool> {
+        let (id, pressed, at) = self.pending_drag?;
+        if self.now.duration_since(at) < DRAG_SETTLE {
+            return None;
+        }
+        self.pending_drag = None;
+        // A click leaves the window where it was: nothing to follow. This
+        // also keeps apps that refuse their size from moving the layout.
+        let now_frame = model.windows.get(&id).and_then(|w| w.info.frame)?;
+        if now_frame.approx_eq(&pressed) {
+            return Some(false);
+        }
+        Some(self.mouse_up(model, id, fx))
+    }
+
+    fn mouse_up(&mut self, model: &Model, id: WindowId, fx: &mut Vec<Effect>) -> bool {
+        let Some(ws) = self.home.get(&id).cloned() else { return false };
+        let Some(m) = self.monitor_of_workspace(&ws) else { return false };
+        let Some(f) = model.windows.get(&id).and_then(|w| w.info.frame) else { return false };
+        let floating = self.workspaces.get(&ws).is_some_and(|w| w.floating.contains(&id));
+        if floating {
+            let landed = self.monitors.iter().find(|mon| contains_point(&mon.screen.frame, center(&f)));
+            if let Some(to) = landed.map(|mon| mon.workspace.clone())
+                && to != ws
+            {
+                self.move_to_workspace(id, &to);
+                return true;
+            }
+            return false;
+        }
+        let Some(target) = self.frames.get(&id).map(|s| s.target) else { return false };
+        let resized = (f.width - target.width).abs() > 2.0 || (f.height - target.height).abs() > 2.0;
+        let gaps = self.config.gaps;
+        let area = self.monitors[m].screen.visible;
+        if resized {
+            let layout = &mut self.workspace_mut(&ws).layout;
+            let mut changed = false;
+            if (f.width - target.width).abs() > 2.0 {
+                changed |= layout.resize(id, Dimension::Width, Amount::To(f.width), area, gaps);
+            }
+            if (f.height - target.height).abs() > 2.0 {
+                changed |= layout.resize(id, Dimension::Height, Amount::To(f.height), area, gaps);
+            }
+            if changed {
+                // New targets for it and its neighbours.
+                self.frames.remove(&id);
+            }
+            return changed;
+        }
+        let moved = (f.x - target.x).abs() > 10.0 || (f.y - target.y).abs() > 10.0;
+        if !moved {
+            return false;
+        }
+        let point = center(&f);
+        for mon in &self.monitors {
+            let Some(other_ws) = self.workspaces.get(&mon.workspace) else { continue };
+            let hit = other_ws
+                .layout
+                .tiled_frames(mon.screen.visible, gaps)
+                .into_iter()
+                .find(|(other, r)| *other != id && contains_point(r, point));
+            if let Some((other, _)) = hit {
+                let other_name = mon.workspace.clone();
+                if other_name == ws {
+                    self.workspace_mut(&ws).layout.swap(id, other);
+                } else {
+                    // Onto another monitor: the window and focus go there.
+                    self.move_to_workspace(id, &other_name);
+                    self.set_focused_workspace(&other_name, fx);
+                }
+                return true;
+            }
+        }
+        false // dropped on nothing: it snaps back
+    }
+
     // ---- views -------------------------------------------------------------
+
+    pub fn menu_state(&self) -> MenuState {
+        let mut names: Vec<&String> = self.workspaces.keys().filter(|n| *n != SCRATCHPAD).collect();
+        names.sort_by(|a, b| name_order(a, b));
+        MenuState {
+            enabled: self.enabled,
+            workspace: self.focused_workspace.clone(),
+            mode: self.mode.clone(),
+            workspaces: names
+                .into_iter()
+                .map(|name| {
+                    let ws = &self.workspaces[name];
+                    MenuWorkspace {
+                        name: name.clone(),
+                        focused: *name == self.focused_workspace,
+                        visible: self.visible(name),
+                        windows: ws.layout.windows().len() + ws.floating.len(),
+                    }
+                })
+                .collect(),
+        }
+    }
 
     pub fn workspace_views(&self, model: &Model) -> Vec<WorkspaceView> {
         let mut names: Vec<&String> = self.workspaces.keys().collect();
@@ -1144,6 +1556,7 @@ impl Tiling {
         command: &Command,
         fx: &mut Vec<Effect>,
         now: Instant,
+        target: Option<WindowId>,
     ) -> Result<(), String> {
         if !self.enabled {
             return Err("Fract is not managing windows; turn it on with: fract enable on".into());
@@ -1163,6 +1576,62 @@ impl Tiling {
             Command::WorkspaceBackAndForth => {
                 let ws = self.previous_workspace.clone().ok_or("no previous workspace yet")?;
                 self.switch_to(model, &ws, now, fx);
+                self.apply(model, false, fx);
+                return Ok(());
+            }
+            Command::WorkspaceAutoBackAndForth(name) => {
+                let ws = if *name == self.focused_workspace {
+                    self.previous_workspace.clone().ok_or("no previous workspace yet")?
+                } else {
+                    self.resolve_workspace(&WorkspaceTarget::Name(name.clone()))?
+                };
+                self.switch_to(model, &ws, now, fx);
+                self.apply(model, false, fx);
+                return Ok(());
+            }
+            Command::SummonWorkspace(name) => {
+                let ws = self.resolve_workspace(&WorkspaceTarget::Name(name.clone()))?;
+                if ws == SCRATCHPAD {
+                    return Err("use the scratchpad command for the scratchpad".into());
+                }
+                let to = self.focused_monitor().ok_or("no monitor is known yet")?;
+                match self.monitor_of_workspace(&ws) {
+                    Some(from) if from != to => {
+                        // On another monitor: the two monitors swap.
+                        let here = self.monitors[to].workspace.clone();
+                        self.monitors[from].workspace = here.clone();
+                        let fid = self.monitors[from].screen.id;
+                        self.workspace_mut(&here).monitor = Some(fid);
+                        self.monitors[to].workspace = ws.clone();
+                    }
+                    Some(_) => {}
+                    None => self.monitors[to].workspace = ws.clone(),
+                }
+                let tid = self.monitors[to].screen.id;
+                self.workspace_mut(&ws).monitor = Some(tid);
+                self.set_focused_workspace(&ws, fx);
+                let recent = self.workspace_mut(&ws).recent(false);
+                self.focus(model, recent, now, fx);
+                self.apply(model, false, fx);
+                return Ok(());
+            }
+            Command::FocusBackAndForth => {
+                let previous = self
+                    .history
+                    .iter()
+                    .skip(1)
+                    .copied()
+                    .find(|id| {
+                        self.home.get(id).is_some_and(|ws| ws != SCRATCHPAD)
+                            && model.windows.get(id).is_some_and(|w| Tiling::movable(model, w))
+                    })
+                    .ok_or("no previously focused window")?;
+                if !self.sticky.contains(&previous) {
+                    let ws = self.home[&previous].clone();
+                    self.show(&ws, fx);
+                    self.set_focused_workspace(&ws, fx);
+                }
+                self.focus(model, Some(previous), now, fx);
                 self.apply(model, false, fx);
                 return Ok(());
             }
@@ -1210,26 +1679,59 @@ impl Tiling {
                     }
                     Volume::Set(n) => format!("set volume output volume {n}"),
                 };
-                fx.push(Effect::Spawn(vec!["/usr/bin/osascript".into(), "-e".into(), script]));
+                fx.push(Effect::Spawn {
+                    args: vec!["/usr/bin/osascript".into(), "-e".into(), script],
+                    env: Vec::new(),
+                });
                 return Ok(());
             }
             Command::ExecAndForget(line) => {
-                fx.push(Effect::Spawn(vec!["/bin/sh".into(), "-c".into(), line.clone()]));
+                // The same variables AeroSpace sets, so scripts written for it work.
+                let window = target.or_else(|| self.current(model)).map(|id| id.0.to_string()).unwrap_or_default();
+                let mut env = Vec::new();
+                for prefix in ["FRACT", "AEROSPACE"] {
+                    env.push((format!("{prefix}_FOCUSED_WORKSPACE"), self.focused_workspace.clone()));
+                    env.push((format!("{prefix}_WINDOW_ID"), window.clone()));
+                }
+                fx.push(Effect::Spawn { args: vec!["/bin/sh".into(), "-c".into(), line.clone()], env });
                 return Ok(());
             }
-            Command::MoveMouse(target) => {
-                let window = self.current(model).and_then(|id| model.windows.get(&id)).and_then(|w| w.info.frame);
-                self.move_mouse(*target, window, fx);
+            Command::MoveMouse(mouse) => {
+                let window = target.or_else(|| self.current(model)).and_then(|id| self.where_window_goes(model, id));
+                self.move_mouse(*mouse, window, fx);
                 return Ok(());
             }
             Command::Scratchpad => return self.scratchpad(model, now, fx),
+            Command::TriggerBinding { key, mode } => {
+                let mode = mode.clone().unwrap_or_else(|| self.mode.clone());
+                let bindings =
+                    self.config.modes.get(&mode).ok_or_else(|| format!("there is no binding mode {mode:?}"))?;
+                let combo = crate::keys::parse_combo(key, self.config.key_mapping)?;
+                let commands = bindings
+                    .find(combo.key, combo.generic | combo.sided)
+                    .ok_or_else(|| format!("nothing is bound to {key} in mode {mode}"))?;
+                if commands.iter().any(|c| matches!(c, Command::TriggerBinding { .. })) {
+                    return Err("a binding cannot trigger another binding".into());
+                }
+                // Run after this command, like a key press.
+                self.callbacks.extend(commands.iter().cloned());
+                return Ok(());
+            }
             _ => {}
         }
 
-        let current = self.current(model).ok_or("no window has focus")?;
+        let current = match target {
+            Some(id) if self.home.contains_key(&id) => id,
+            Some(id) => return Err(format!("window {} is not managed by Fract (see fract list-windows)", id.0)),
+            None => self.current(model).ok_or("no window has focus")?,
+        };
         let ws_name = self.home.get(&current).cloned().ok_or("the focused window is not managed by Fract")?;
-        let monitor = self.monitor_of_workspace(&ws_name).ok_or("the focused window is not on a shown workspace")?;
-        let area = self.monitors[monitor].screen.visible;
+        // Only commands that lay the window out need its workspace shown;
+        // close, minimize or moving it elsewhere work on hidden windows too.
+        let area = self.monitor_of_workspace(&ws_name).map(|m| self.monitors[m].screen.visible);
+        let shown = || area.ok_or_else(|| "the window is on a hidden workspace".to_string());
+        // A --window-id command on another window leaves focus where it is.
+        let acts_on_focus = target.is_none() || model.focused_window() == Some(current);
         let gaps = self.config.gaps;
         let tiled = self.workspaces.get(&ws_name).is_some_and(|w| w.layout.contains(current));
         let need_tiled = || if tiled { Ok(()) } else { Err("the focused window is not tiled".to_string()) };
@@ -1243,7 +1745,7 @@ impl Tiling {
                     // From a floating window: the tiled window nearest in that direction.
                     let from =
                         model.windows.get(&current).and_then(|w| w.info.frame).ok_or("the window has no frame")?;
-                    let frames = ws.layout.tiled_frames(area, gaps);
+                    let frames = ws.layout.tiled_frames(shown()?, gaps);
                     nearest(&frames, from, *dir)
                 };
                 let target = match target {
@@ -1290,6 +1792,7 @@ impl Tiling {
             }
             Command::Resize(dimension, amount) => {
                 need_tiled()?;
+                let area = shown()?;
                 if !self.workspace_mut(&ws_name).layout.resize(current, *dimension, *amount, area, gaps) {
                     return Err("nothing to resize against in that direction".into());
                 }
@@ -1354,10 +1857,10 @@ impl Tiling {
                 let on = toggle.apply(ws.layout.fullscreen == Some(current));
                 ws.layout.fullscreen = on.then_some(current);
             }
-            Command::Close if self.focus_is_unmanaged(model) => {
+            Command::Close if target.is_none() && self.focus_is_unmanaged(model) => {
                 return Err("the focused window is not managed by Fract; close it with Command-W".into());
             }
-            Command::CloseAllWindowsButCurrent if self.focus_is_unmanaged(model) => {
+            Command::CloseAllWindowsButCurrent if target.is_none() && self.focus_is_unmanaged(model) => {
                 return Err("the focused window is not managed by Fract".into());
             }
             Command::Close => {
@@ -1386,8 +1889,8 @@ impl Tiling {
                 if *focus_follows_window && to != SCRATCHPAD {
                     self.switch_to(model, &to, now, fx);
                     self.focus(model, Some(current), now, fx);
-                } else {
-                    let next = self.workspace_mut(&ws_name).recent(false);
+                } else if acts_on_focus {
+                    let next = self.next_focus(model, &ws_name, Some(current));
                     self.focus(model, next, now, fx);
                 }
             }
@@ -1395,8 +1898,10 @@ impl Tiling {
                 let m = self.resolve_monitor(target)?;
                 let to = self.monitors[m].workspace.clone();
                 self.move_to_workspace(current, &to);
-                let next = self.workspace_mut(&ws_name).recent(false);
-                self.focus(model, next, now, fx);
+                if acts_on_focus {
+                    let next = self.next_focus(model, &ws_name, Some(current));
+                    self.focus(model, next, now, fx);
+                }
             }
             Command::Sticky(toggle) => {
                 let on = toggle.apply(self.sticky.contains(&current));
@@ -1413,7 +1918,33 @@ impl Tiling {
                     self.move_to_workspace(current, &shown);
                 }
             }
-            _ => unreachable!("handled above or by the caller"),
+            Command::MacosNativeFullscreen(toggle) => {
+                let w = model.windows.get(&current).ok_or("the window is gone")?;
+                let on = toggle.apply(w.info.fullscreen);
+                fx.push(Effect::SetWindowFlag {
+                    pid: w.pid,
+                    native_id: w.info.native_id,
+                    attribute: "AXFullScreen".into(),
+                    value: on,
+                });
+                return Ok(());
+            }
+            Command::MacosNativeMinimize => {
+                let w = model.windows.get(&current).ok_or("the window is gone")?;
+                if model.focused_window() == Some(current) {
+                    // macOS picks the next window itself, perhaps on a hidden
+                    // workspace; treat it like a close instead.
+                    self.closed_focus = Some(ws_name.clone());
+                }
+                fx.push(Effect::SetWindowFlag {
+                    pid: w.pid,
+                    native_id: w.info.native_id,
+                    attribute: "AXMinimized".into(),
+                    value: true,
+                });
+                return Ok(());
+            }
+            other => return Err(format!("{other:?} cannot run here")),
         }
         self.collect_garbage();
         self.apply(model, false, fx);

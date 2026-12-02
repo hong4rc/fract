@@ -26,15 +26,19 @@ usage: fract <command>
                            --timing logs how long each command takes
   ping                     check that the daemon is running
   list-apps [--json]       apps Fract watches
-  list-windows [--json]    windows Fract tracks and how each is classified
+  list-windows [--workspace <name>|focused] [--format <text>] [--json]
+                           windows Fract tracks, how each is classified, and
+                           their workspace; --format takes AeroSpace's placeholders
+                           such as '%{window-id}%{tab}%{app-name}%{tab}%{window-title}'
   tree                     apps and their windows as JSON
   debug-window <id> [--redact]
                            every Accessibility attribute of one window, as JSON;
                            --redact hides titles and contents (for test fixtures)
   subscribe                print every change as one JSON line until interrupted
   audit                    compare Fract's windows with the window server's own list
-  list-workspaces [--focused] [--json]
+  list-workspaces [--focused] [--visible] [--empty yes|no] [--format <text>] [--json]
                            workspaces: * focused, + shown on a monitor
+  list-modes               binding modes, the active one marked
   list-monitors [--json]   monitors, left to right, with the workspace each shows
   recover                  bring back every window left off screen (after a crash)
   quit                     bring every window back on screen and stop the daemon
