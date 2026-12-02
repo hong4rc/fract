@@ -41,6 +41,9 @@ if locked; then
   exit 3
 fi
 
+# Keep the display awake (no idle lock) for as long as this script runs.
+caffeinate -d -i -u -w $$ &
+
 mkdir -p "$(dirname "$OUT")" "$(dirname "$CFG")"
 : >"$OUT"
 note() { echo "$*" | tee -a "$OUT"; }
