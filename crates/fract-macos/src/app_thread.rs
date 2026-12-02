@@ -17,8 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fract_core::ipc::{error_line, ok_line};
-use fract_core::model::{AppInfo, AppSnapshot};
+use fract_core::model::{AppInfo, AppSnapshot, Rect};
 use fract_core::reactor::{Input, ScanError};
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use objc2_application_services::{AXObserver, AXUIElement};
 use objc2_core_foundation::{CFRetained, CFRunLoop, CFRunLoopRunResult, CFString, kCFRunLoopDefaultMode};
 use serde_json::Value;
@@ -45,6 +46,16 @@ const WINDOW_NOTIFICATIONS: &[&str] = &[
 
 pub enum Command {
     Rescan,
+    /// Move and resize windows: (native id, frame). With `issued`, the time
+    /// the request reached the daemon, the write time is logged.
+    SetFrames {
+        frames: Vec<(u32, Rect)>,
+        issued: Option<Instant>,
+        /// Told when the writes are done (used when quitting).
+        done: Option<Sender<bool>>,
+    },
+    Focus(u32),
+    Close(u32),
     /// Dump every attribute of one window, merge it into `extra` under
     /// `attributes`, and send the reply line.
     Dump {
@@ -158,6 +169,18 @@ fn watch(info: AppInfo, sink: Sink, rx: Receiver<Command>, safety_rescan: Durati
         loop {
             match rx.try_recv() {
                 Ok(Command::Rescan) => rescan = true,
+                Ok(Command::SetFrames { frames, issued, done }) => {
+                    let ok = w.set_frames(&frames, issued);
+                    if let Some(done) = done {
+                        let _ = done.send(ok);
+                    }
+                    rescan = true;
+                }
+                Ok(Command::Focus(native_id)) => w.focus(native_id),
+                Ok(Command::Close(native_id)) => {
+                    w.close(native_id);
+                    rescan = true;
+                }
                 Ok(Command::Dump { native_id, extra, reply }) => w.dump(native_id, extra, reply),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
@@ -224,6 +247,75 @@ impl Watcher {
         snapshot.focused = ax::focused_window_id(&self.app);
         snapshot.hidden = ax::boolean(&self.app, "AXHidden").unwrap_or(false);
         Ok(snapshot)
+    }
+
+    /// Writes the frames; true when every write succeeded.
+    fn set_frames(&self, frames: &[(u32, Rect)], issued: Option<Instant>) -> bool {
+        let start = Instant::now();
+        let mut all_ok = true;
+        // Apps with "enhanced user interface" on (switched on by assistive
+        // tools, Chrome and Electron among them) animate every move. Turn it
+        // off while writing, then restore it.
+        let enhanced = ax::boolean(&self.app, "AXEnhancedUserInterface") == Some(true);
+        if enhanced {
+            ax::set_bool(&self.app, "AXEnhancedUserInterface", false);
+        }
+        for (native_id, frame) in frames {
+            match self.elements.get(native_id) {
+                Some(win) => {
+                    let err = ax::set_frame(win, *frame);
+                    if err != objc2_application_services::AXError::Success {
+                        all_ok = false;
+                        log!("{} ({}): moving window {native_id} failed: {err:?}", self.name, self.pid);
+                    }
+                }
+                None => {
+                    all_ok = false;
+                    log!("{} ({}): window {native_id} to move is gone", self.name, self.pid);
+                }
+            }
+        }
+        if enhanced {
+            ax::set_bool(&self.app, "AXEnhancedUserInterface", true);
+        }
+        if let Some(issued) = issued {
+            log!(
+                "timing: {} ({}): {} frames written in {:.2} ms; {:.2} ms after the request",
+                self.name,
+                self.pid,
+                frames.len(),
+                start.elapsed().as_secs_f64() * 1000.0,
+                issued.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        all_ok
+    }
+
+    fn focus(&self, native_id: u32) {
+        match self.elements.get(&native_id) {
+            Some(win) => {
+                let err = ax::focus(&self.app, win);
+                if err != objc2_application_services::AXError::Success {
+                    log!("{} ({}): focusing window {native_id}: {err:?}", self.name, self.pid);
+                }
+                // AeroSpace also activates the app through AppKit; between the
+                // two, the app comes to the front on every macOS version.
+                // NSRunningApplication is documented as safe on any thread.
+                if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(self.pid) {
+                    app.activateWithOptions(NSApplicationActivationOptions::empty());
+                }
+            }
+            None => log!("{} ({}): window {native_id} to focus is gone", self.name, self.pid),
+        }
+    }
+
+    fn close(&self, native_id: u32) {
+        if let Some(win) = self.elements.get(&native_id) {
+            let err = ax::close(win);
+            if err != objc2_application_services::AXError::Success {
+                log!("{} ({}): closing window {native_id}: {err:?}", self.name, self.pid);
+            }
+        }
     }
 
     fn dump(&self, native_id: u32, mut extra: Value, reply: Sender<String>) {

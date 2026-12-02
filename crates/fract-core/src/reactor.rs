@@ -4,10 +4,16 @@
 //! data (see the tests at the end of this file).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
 
 use crate::classify::{Class, Facts, Rules};
-use crate::ipc::{Event, Request, ok_line};
-use crate::model::{App, AppInfo, AppPolicy, AppSnapshot, AppState, Model, Window, WindowInfo};
+use crate::command::Command;
+use crate::config::Config;
+use crate::ipc::{Event, Request, Tree, ok_line};
+use crate::keys::Bindings;
+use crate::model::{App, AppInfo, AppPolicy, AppSnapshot, AppState, Model, Rect, Window, WindowInfo};
+use crate::tiling::{Journal, Screen, Tiling};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScanError {
@@ -29,6 +35,19 @@ pub enum Input {
         pid: i32,
         result: Result<AppSnapshot, ScanError>,
     },
+    /// The screens changed (or became known); the main one (with the menu
+    /// bar) first.
+    Screens(Vec<Screen>),
+    /// Another window manager is running (its name), or none is. Two managers
+    /// moving the same windows fight, so Fract does not tile while one runs.
+    OtherManager(Option<String>),
+    /// The left mouse button was released: a drag of a tiled window may
+    /// have ended, so frames are checked again.
+    MouseUp,
+    /// macOS announced that the screen was locked (true) or unlocked.
+    ScreenLocked(bool),
+    /// A wake-up asked for with `Effect::WakeAfter` is due.
+    Tick,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,28 +60,105 @@ pub enum Effect {
     Publish(Event),
     /// Write a line to the daemon log.
     Log(String),
+    /// Move and resize windows of one app: (native id, frame).
+    SetFrames { pid: i32, frames: Vec<(u32, Rect)> },
+    /// Give a window keyboard focus and bring its app to the front.
+    Focus { pid: i32, native_id: u32 },
+    /// Press a window's close button.
+    Close { pid: i32, native_id: u32 },
+    /// The key bindings to listen for; `None` stops listening.
+    Hotkeys(Option<Arc<Bindings>>),
+    /// Rescan every watched app now.
+    RescanAll,
+    /// Write the state file (`None`: delete it, nothing is parked).
+    SaveState(Option<Journal>),
+    /// Put the mouse pointer here, unless it is already inside `unless_inside`.
+    MoveMouse { x: f64, y: f64, unless_inside: Rect },
+    /// Start a program and do not wait for it.
+    Spawn(Vec<String>),
+    /// Let every key through (an app listed in exclude-bindings-for-apps is
+    /// in front), or listen again.
+    BindingsPaused(bool),
+    /// Send `Input::Tick` after this long.
+    WakeAfter(std::time::Duration),
 }
 
 pub struct Reactor {
     pub model: Model,
+    pub tiling: Tiling,
     rules: Rules,
     /// Menu bar agents that are running but not watched yet. Fract starts
     /// watching one the first time it becomes frontmost; most never do.
     dormant: HashMap<i32, AppInfo>,
+    /// The login window is in front: the screen is locked, or the user is
+    /// logging out or switching users.
+    login_window_in_front: bool,
+    /// macOS said the screen is locked.
+    lock_announced: bool,
+    other_manager: Option<String>,
+    bindings_paused: bool,
+}
+
+/// While the screen is locked, macOS answers every app's window list with
+/// nothing (measured on 27.2: all windows "closed" 16 ms after the login
+/// window came to the front). Believing that would empty the layout on every
+/// lock, so windows that vanish while locked are kept until a rescan after
+/// unlocking.
+fn is_login_window(info: &AppInfo) -> bool {
+    info.name == "loginwindow" || info.bundle_id.as_deref() == Some("com.apple.loginwindow")
 }
 
 impl Reactor {
     pub fn new(rules: Rules) -> Reactor {
-        Reactor { model: Model::default(), rules, dormant: HashMap::new() }
+        Reactor {
+            model: Model::default(),
+            tiling: Tiling::new(Config::builtin()),
+            rules,
+            dormant: HashMap::new(),
+            login_window_in_front: false,
+            lock_announced: false,
+            other_manager: None,
+            bindings_paused: false,
+        }
+    }
+
+    /// The session is locked or not in use: window lists cannot be trusted.
+    pub fn locked(&self) -> bool {
+        self.login_window_in_front || self.lock_announced
     }
 
     pub fn handle(&mut self, input: Input) -> Vec<Effect> {
+        self.handle_at(input, Instant::now())
+    }
+
+    /// `handle` at a given time (tests use made-up times).
+    pub fn handle_at(&mut self, input: Input, now: Instant) -> Vec<Effect> {
         let focus_before = (self.model.focused_window(), self.model.frontmost);
         let mut fx = Vec::new();
+        let mut repair = false;
+        let was_locked = self.locked();
         match input {
+            Input::ScreenLocked(locked) => self.lock_announced = locked,
+            Input::Screens(screens) => {
+                let known: Vec<&Screen> = self.tiling.monitors.iter().map(|m| &m.screen).collect();
+                if known != screens.iter().collect::<Vec<_>>() {
+                    self.tiling.set_screens(screens);
+                    repair = true;
+                }
+            }
+            Input::OtherManager(name) => self.other_manager = name,
+            Input::Tick => {}
+            Input::MouseUp => repair = true,
             Input::AppLaunched(info) => self.launched(info, &mut fx),
             Input::AppActivated(pid) => {
                 self.model.frontmost = Some(pid);
+                let info = self.dormant.get(&pid).or_else(|| self.model.apps.get(&pid).map(|a| &a.info));
+                self.login_window_in_front = info.is_some_and(is_login_window);
+                if !self.login_window_in_front {
+                    // An ordinary app in front means the session is in use,
+                    // even if the unlock announcement went missing.
+                    self.lock_announced = false;
+                }
                 if let Some(info) = self.dormant.remove(&pid) {
                     self.start(info, &mut fx);
                 }
@@ -88,7 +184,184 @@ impl Reactor {
         if focus_after != focus_before {
             fx.push(Effect::Publish(Event::FocusChanged { window: focus_after.0, pid: focus_after.1 }));
         }
+        match (was_locked, self.locked()) {
+            (false, true) => fx.push(Effect::Log("screen locked; keeping every window until it is unlocked".into())),
+            (true, false) => {
+                fx.push(Effect::Log("screen unlocked; rescanning every app".into()));
+                fx.push(Effect::RescanAll);
+                repair = true; // the screens may have changed while locked
+            }
+            _ => {}
+        }
+        if self.locked() {
+            return fx; // nothing on screen can be trusted or moved
+        }
+        if self.tiling.enabled
+            && let Some(name) = self.other_manager.clone()
+        {
+            self.set_enabled(false, &format!("{name} is running"), &mut fx);
+        }
+        self.tiling.now = now;
+        if self.tiling.enabled {
+            let mut changed = self.tiling.expire_focus(&self.model, now, &mut fx);
+            changed |= self.tiling.sync(&mut self.model);
+            changed |= self.tiling.follow_focus(&self.model, focus_before.0, &mut fx);
+            if changed || repair {
+                self.tiling.apply(&self.model, repair, &mut fx);
+            }
+            self.update_bindings_pause(&mut fx);
+            if let Some(after) = self.tiling.wake_needed() {
+                fx.push(Effect::WakeAfter(after));
+            }
+        }
         fx
+    }
+
+    /// Lets every key through while an app from exclude-bindings-for-apps
+    /// is in front.
+    fn update_bindings_pause(&mut self, fx: &mut Vec<Effect>) {
+        let front =
+            self.model.frontmost.and_then(|pid| self.model.apps.get(&pid)).and_then(|a| a.info.bundle_id.as_deref());
+        let paused = front.is_some_and(|b| self.tiling.config.exclude_bindings_for_apps.iter().any(|e| e == b));
+        if paused != self.bindings_paused {
+            self.bindings_paused = paused;
+            fx.push(Effect::BindingsPaused(paused));
+        }
+    }
+
+    /// At a start without tiling: brings back every window a previous run
+    /// left parked off screen (after a crash or `kill -9`), to its saved frame
+    /// or the middle of the main monitor.
+    ///
+    /// Automatic recovery (`explicit` false) moves only the windows the state
+    /// file says Fract parked, never anything else. `fract recover`
+    /// (`explicit`) moves every window off screen, because the owner asked.
+    /// Neither moves anything while another window manager runs: its hidden
+    /// windows sit in the same corner on purpose.
+    pub fn recover(&self, journal: Option<&Journal>, explicit: bool) -> Vec<Effect> {
+        if let Some(name) = &self.other_manager {
+            return vec![Effect::Log(format!("{name} is running; leaving every window where it is"))];
+        }
+        let parked = journal.map(Journal::parked_windows).unwrap_or_default();
+        let monitors = &self.tiling.monitors;
+        let Some(main) = monitors.iter().find(|m| m.main).or(monitors.first()) else { return Vec::new() };
+        let saved: HashMap<(i32, u32), Rect> = journal
+            .map(|j| j.saved_frames.iter().map(|s| ((s.pid, s.native_id), s.frame)).collect())
+            .unwrap_or_default();
+        let mut writes: std::collections::BTreeMap<i32, Vec<(u32, Rect)>> = Default::default();
+        for w in self.model.windows.values() {
+            if w.effective_class() == Class::Ignore || w.info.minimized || w.info.fullscreen {
+                continue;
+            }
+            if !explicit && !parked.contains(&(w.pid, w.info.native_id)) {
+                continue;
+            }
+            let Some(f) = w.info.frame else { continue };
+            let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
+            let on_screen = monitors.iter().any(|m| {
+                let r = m.screen.frame;
+                cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
+            });
+            if on_screen {
+                continue;
+            }
+            let area = main.screen.visible;
+            let frame = saved.get(&(w.pid, w.info.native_id)).copied().unwrap_or_else(|| {
+                let (wd, ht) = (f.width.min(area.width), f.height.min(area.height));
+                Rect::new(
+                    (area.x + (area.width - wd) / 2.0).round(),
+                    (area.y + (area.height - ht) / 2.0).round(),
+                    wd,
+                    ht,
+                )
+            });
+            writes.entry(w.pid).or_default().push((w.info.native_id, frame));
+        }
+        let count: usize = writes.values().map(Vec::len).sum();
+        let mut fx: Vec<Effect> = Vec::new();
+        if count > 0 {
+            fx.push(Effect::Log(format!("brought back {count} windows left off screen")));
+        }
+        fx.extend(writes.into_iter().map(|(pid, frames)| Effect::SetFrames { pid, frames }));
+        fx.push(Effect::SaveState(None));
+        fx
+    }
+
+    /// Runs a command from the command line or a key binding.
+    /// `reload-config` needs the file system and is handled by the daemon.
+    pub fn run(&mut self, command: &Command) -> (Result<(), String>, Vec<Effect>) {
+        self.run_at(command, Instant::now())
+    }
+
+    /// `run` at a given time (tests use made-up times).
+    pub fn run_at(&mut self, command: &Command, now: Instant) -> (Result<(), String>, Vec<Effect>) {
+        let mut fx = Vec::new();
+        self.tiling.now = now;
+        let turning_off = matches!(command, Command::Enable(t) if !t.apply(self.tiling.enabled));
+        if self.locked() && !turning_off {
+            return (Err("the screen is locked".into()), fx);
+        }
+        let result = match command {
+            Command::Enable(toggle) => {
+                let on = toggle.apply(self.tiling.enabled);
+                match self.other_manager.clone() {
+                    Some(name) if on => Err(format!("{name} is running; quit it first, then run: fract enable on")),
+                    _ => {
+                        self.set_enabled(on, "enable command", &mut fx);
+                        Ok(())
+                    }
+                }
+            }
+            Command::ReloadConfig => Err("reload-config is handled by the daemon".into()),
+            _ => self.tiling.run(&mut self.model, command, &mut fx, now),
+        };
+        (result, fx)
+    }
+
+    /// Uses a new config: gaps take effect at once, bindings when listening.
+    pub fn set_config(&mut self, config: Config) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        self.tiling.config = config;
+        if !self.tiling.config.modes.contains_key(&self.tiling.mode) {
+            self.tiling.mode = "main".into();
+        }
+        if self.tiling.enabled {
+            fx.push(self.tiling.hotkeys());
+            self.tiling.apply(&self.model, false, &mut fx);
+        }
+        fx
+    }
+
+    fn set_enabled(&mut self, on: bool, reason: &str, fx: &mut Vec<Effect>) {
+        if on == self.tiling.enabled {
+            return;
+        }
+        if on {
+            self.tiling.start(&mut self.model, fx);
+        } else {
+            self.tiling.stop(&self.model, fx);
+        }
+        let state = if on { "managing windows" } else { "stopped managing windows" };
+        fx.push(Effect::Log(format!("{state} ({reason})")));
+        fx.push(Effect::Publish(Event::EnabledChanged { enabled: on, reason: reason.into() }));
+    }
+
+    /// The name of another running window manager, as last reported.
+    pub fn other_manager(&self) -> Option<&str> {
+        self.other_manager.as_deref()
+    }
+
+    pub fn tree(&self) -> Tree {
+        let enabled = self.tiling.enabled;
+        Tree {
+            enabled,
+            mode: self.tiling.mode.clone(),
+            focused_workspace: enabled.then(|| self.tiling.focused_workspace.clone()),
+            monitors: self.tiling.monitor_views(),
+            workspaces: if enabled { self.tiling.workspace_views(&self.model) } else { Vec::new() },
+            other_window_manager: self.other_manager().map(String::from),
+            ..self.model.tree()
+        }
     }
 
     /// Answers the requests that only need the model. Returns `None` for the
@@ -98,11 +371,17 @@ impl Reactor {
             Request::Ping => ok_line(serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": crate::ipc::PROTOCOL_VERSION,
+                "enabled": self.tiling.enabled,
+                "other-window-manager": self.other_manager(),
             })),
             Request::ListApps => ok_line(self.model.app_views()),
             Request::ListWindows => ok_line(self.model.window_views()),
-            Request::Tree => ok_line(self.model.tree()),
-            Request::DebugWindow { .. } | Request::Subscribe => return None,
+            Request::Tree => ok_line(self.tree()),
+            Request::DebugWindow { .. }
+            | Request::Subscribe
+            | Request::Run { .. }
+            | Request::Recover
+            | Request::Quit => return None,
         })
     }
 
@@ -191,7 +470,7 @@ impl Reactor {
                 let id = self.model.new_window_id();
                 fx.push(Effect::Log(format!("window {} of {name}: {class:?} by rule {rule}", id.0)));
                 let settled = settles(class, &info);
-                let window = Window { id, pid, info, class, rule: rule.to_string(), settled };
+                let window = Window { id, pid, info, class, rule: rule.to_string(), settled, forced: None };
                 self.model.by_native.insert((pid, native), id);
                 self.model.windows.insert(id, window);
                 let view = self.model.window_view(&self.model.windows[&id]);
@@ -199,6 +478,9 @@ impl Reactor {
             }
         }
 
+        if self.locked() {
+            return;
+        }
         let gone: Vec<_> = self
             .model
             .windows_of(pid)
@@ -218,6 +500,7 @@ impl Reactor {
 mod tests {
     use super::*;
     use crate::model::WindowId;
+    use std::time::Instant;
 
     fn app(pid: i32, policy: AppPolicy) -> AppInfo {
         AppInfo { pid, name: format!("app{pid}"), bundle_id: Some(format!("com.example.app{pid}")), policy }
@@ -376,6 +659,589 @@ mod tests {
         let mut r = started();
         r.handle(snap(vec![win(10), win(10)]));
         assert_eq!(r.model.windows.len(), 1);
+    }
+
+    const SCREEN: Rect = Rect::new(0.0, 0.0, 1200.0, 800.0);
+
+    fn at(native_id: u32, x: f64) -> WindowInfo {
+        WindowInfo { frame: Some(Rect::new(x, 100.0, 300.0, 300.0)), ..win(native_id) }
+    }
+
+    fn writes(fx: &[Effect]) -> Vec<(u32, Rect)> {
+        fx.iter()
+            .filter_map(|e| if let Effect::SetFrames { frames, .. } = e { Some(frames.clone()) } else { None })
+            .flatten()
+            .collect()
+    }
+
+    /// One app with windows 10 (right) and 11 (left), tiling switched on.
+    fn tiling() -> Reactor {
+        let mut r = started();
+        r.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        r.handle(Input::Snapshot {
+            pid: 1,
+            result: Ok(AppSnapshot {
+                windows: vec![at(10, 500.0), at(11, 50.0)],
+                focused: Some(11),
+                ..Default::default()
+            }),
+        });
+        r.handle(Input::AppActivated(1));
+        let (result, fx) = r.run(&Command::Enable(crate::command::Toggle::On));
+        result.unwrap();
+        // Screen order: 11 is further left, so it gets the left half.
+        assert_eq!(
+            writes(&fx),
+            vec![(11, Rect::new(0.0, 0.0, 600.0, 800.0)), (10, Rect::new(600.0, 0.0, 600.0, 800.0))]
+        );
+        assert!(fx.iter().any(|e| matches!(e, Effect::Hotkeys(Some(_)))));
+        r
+    }
+
+    fn screen(id: u32, frame: Rect) -> Screen {
+        Screen { id, name: format!("screen {id}"), frame, visible: frame }
+    }
+
+    /// The tiled windows of the focused workspace.
+    fn tiled(r: &Reactor) -> Vec<WindowId> {
+        r.tiling.workspaces.get(&r.tiling.focused_workspace).map(|w| w.layout.windows()).unwrap_or_default()
+    }
+
+    fn snap_frames(r: &mut Reactor, frames: &[(u32, Rect)], focused: u32) -> Vec<Effect> {
+        let windows = frames.iter().map(|(n, f)| WindowInfo { frame: Some(*f), ..win(*n) }).collect();
+        r.handle(Input::Snapshot {
+            pid: 1,
+            result: Ok(AppSnapshot { windows, focused: Some(focused), ..Default::default() }),
+        })
+    }
+
+    #[test]
+    fn a_window_that_refuses_its_frame_is_retried_a_bounded_number_of_times() {
+        let mut r = tiling();
+        let left = Rect::new(0.0, 0.0, 600.0, 800.0);
+        // The app keeps window 10 narrower than asked (a minimum or a grid).
+        let clamped = Rect::new(600.0, 0.0, 580.0, 800.0);
+        let fx = snap_frames(&mut r, &[(11, left), (10, clamped)], 11);
+        assert!(writes(&fx).is_empty(), "a reported frame never causes a write by itself");
+        let retries: usize = (0..10).map(|_| writes(&r.handle(Input::MouseUp)).len()).sum();
+        assert_eq!(retries, 2, "three writes in all, the first one included");
+        // Once the window takes its frame, it may be repaired again later.
+        snap_frames(&mut r, &[(11, left), (10, Rect::new(600.0, 0.0, 600.0, 800.0))], 11);
+        snap_frames(&mut r, &[(11, left), (10, clamped)], 11);
+        assert_eq!(writes(&r.handle(Input::MouseUp)).len(), 1);
+    }
+
+    #[test]
+    fn new_windows_split_the_space_and_closed_ones_give_it_back() {
+        let mut r = tiling();
+        let left = Rect::new(0.0, 0.0, 600.0, 800.0);
+        let right = Rect::new(600.0, 0.0, 600.0, 800.0);
+        let fx = snap_frames(&mut r, &[(11, left), (10, right), (12, right)], 11);
+        // 12 goes right after the focused window 11.
+        assert_eq!(
+            writes(&fx),
+            vec![
+                (11, Rect::new(0.0, 0.0, 400.0, 800.0)),
+                (12, Rect::new(400.0, 0.0, 400.0, 800.0)),
+                (10, Rect::new(800.0, 0.0, 400.0, 800.0))
+            ]
+        );
+        let fx = snap_frames(
+            &mut r,
+            &[(11, Rect::new(0.0, 0.0, 400.0, 800.0)), (10, Rect::new(800.0, 0.0, 400.0, 800.0))],
+            11,
+        );
+        assert_eq!(writes(&fx), vec![(11, left), (10, right)]);
+    }
+
+    #[test]
+    fn minimized_and_floating_windows_leave_the_tree() {
+        let mut r = tiling();
+        let left = Rect::new(0.0, 0.0, 600.0, 800.0);
+        let right = Rect::new(600.0, 0.0, 600.0, 800.0);
+        let minimized = WindowInfo { minimized: true, frame: Some(right), ..win(10) };
+        r.handle(Input::Snapshot {
+            pid: 1,
+            result: Ok(AppSnapshot {
+                windows: vec![WindowInfo { frame: Some(left), ..win(11) }, minimized],
+                focused: Some(11),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(tiled(&r), vec![WindowId(2)]);
+        snap_frames(&mut r, &[(11, SCREEN), (10, right)], 11);
+        assert_eq!(tiled(&r).len(), 2);
+
+        let (result, fx) = r.run(&crate::command::parse("layout floating tiling").unwrap());
+        result.unwrap();
+        assert_eq!(tiled(&r), vec![WindowId(1)], "the focused window 11 floats");
+        assert_eq!(writes(&fx), vec![(10, SCREEN)]);
+        assert_eq!(r.model.window_views().iter().find(|w| w.native_id == 11).unwrap().class, Class::Float);
+        // A rescan does not undo it.
+        snap_frames(&mut r, &[(11, left), (10, SCREEN)], 11);
+        assert_eq!(tiled(&r), vec![WindowId(1)]);
+        let (result, _) = r.run(&crate::command::parse("layout floating tiling").unwrap());
+        result.unwrap();
+        assert_eq!(tiled(&r).len(), 2);
+    }
+
+    #[test]
+    fn focus_commands_name_the_neighbour_and_survive_a_stale_report() {
+        let mut r = tiling();
+        let (result, fx) = r.run(&crate::command::parse("focus right").unwrap());
+        result.unwrap();
+        assert!(fx.contains(&Effect::Focus { pid: 1, native_id: 10 }));
+        // macOS still reports the old window once before the new one.
+        let left = Rect::new(0.0, 0.0, 600.0, 800.0);
+        let right = Rect::new(600.0, 0.0, 600.0, 800.0);
+        snap_frames(&mut r, &[(11, left), (10, right)], 11);
+        assert!(
+            r.run(&crate::command::parse("focus right").unwrap()).0.unwrap_err().contains("no window to the right")
+        );
+        let (result, fx) = r.run(&crate::command::parse("focus left").unwrap());
+        result.unwrap();
+        assert!(fx.contains(&Effect::Focus { pid: 1, native_id: 11 }));
+    }
+
+    #[test]
+    fn another_window_manager_keeps_tiling_off() {
+        let mut r = tiling();
+        let fx = r.handle(Input::OtherManager(Some("AeroSpace".into())));
+        assert!(!r.tiling.enabled);
+        assert!(fx.contains(&Effect::Hotkeys(None)));
+        assert!(published(&fx).iter().any(|e| matches!(e, Event::EnabledChanged { enabled: false, .. })));
+        let (result, fx) = r.run(&Command::Enable(crate::command::Toggle::On));
+        assert!(result.unwrap_err().contains("AeroSpace is running"));
+        assert!(fx.is_empty());
+        assert_eq!(r.tree().other_window_manager.as_deref(), Some("AeroSpace"));
+        r.handle(Input::OtherManager(None));
+        r.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
+    }
+
+    #[test]
+    fn a_focus_change_macos_never_confirms_expires() {
+        let mut r = tiling();
+        let t0 = Instant::now();
+        let (result, fx) = r.run_at(&crate::command::parse("focus right").unwrap(), t0);
+        result.unwrap();
+        assert!(fx.contains(&Effect::Focus { pid: 1, native_id: 10 }));
+        // The app never comes round: after the timeout macOS's focus (11) counts again.
+        let later = t0 + std::time::Duration::from_secs(1);
+        let (_, fx) = r.run_at(&Command::Close, later);
+        assert!(fx.contains(&Effect::Close { pid: 1, native_id: 11 }));
+    }
+
+    #[test]
+    fn an_app_quitting_while_locked_cannot_break_commands() {
+        let mut r = tiling();
+        r.handle(Input::ScreenLocked(true));
+        r.handle(Input::AppTerminated(1));
+        let (result, fx) = r.run(&crate::command::parse("focus right").unwrap());
+        assert!(result.unwrap_err().contains("locked"));
+        assert!(fx.is_empty());
+        let (result, fx) = r.run(&Command::Enable(crate::command::Toggle::Off));
+        result.unwrap();
+        assert!(fx.contains(&Effect::Hotkeys(None)), "switching off works even while locked");
+    }
+
+    #[test]
+    fn a_screen_change_while_locked_applies_on_unlock() {
+        let mut r = tiling();
+        r.handle(Input::ScreenLocked(true));
+        let smaller = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        assert!(writes(&r.handle(Input::Screens(vec![screen(1, smaller)]))).is_empty());
+        let fx = r.handle(Input::ScreenLocked(false));
+        assert_eq!(
+            writes(&fx),
+            vec![(11, Rect::new(0.0, 0.0, 500.0, 800.0)), (10, Rect::new(500.0, 0.0, 500.0, 800.0))]
+        );
+    }
+
+    #[test]
+    fn windows_on_a_second_screen_tile_there_and_turning_a_container_does_not_pin_the_class() {
+        let mut r = tiling();
+        let external = Rect::new(1200.0, 0.0, 1920.0, 1080.0);
+        r.handle(Input::Screens(vec![screen(1, SCREEN), screen(2, external)]));
+        // A new window on the external screen goes to the workspace focused
+        // (it was not there when tiling started).
+        snap_frames(&mut r, &[(11, SCREEN), (10, Rect::new(1500.0, 100.0, 800.0, 600.0))], 11);
+        assert_eq!(r.tiling.monitors.len(), 2);
+        assert_eq!(r.tiling.monitors[1].workspace, "2");
+        let (result, fx) = r.run(&crate::command::parse("move-node-to-monitor right").unwrap());
+        result.unwrap();
+        assert!(writes(&fx).contains(&(11, external)), "{fx:?}");
+        // Focus stays on the left monitor; the window waits on the right one.
+        assert_eq!(r.tiling.focused_workspace, "1");
+        r.run(&crate::command::parse("focus-monitor right").unwrap()).0.unwrap();
+        assert_eq!(r.tiling.focused_workspace, "2");
+        r.run(&crate::command::parse("layout vertical").unwrap()).0.unwrap();
+        assert_eq!(r.model.windows[&WindowId(2)].forced, None);
+    }
+
+    #[test]
+    fn commands_need_tiling_on_and_new_gaps_apply_at_once() {
+        let mut r = started();
+        assert!(r.run(&crate::command::parse("focus left").unwrap()).0.unwrap_err().contains("enable on"));
+        let mut r = tiling();
+        let fx = r.set_config(Config::parse("[gaps]\nouter = 10\ninner = 20").unwrap());
+        assert_eq!(
+            writes(&fx),
+            vec![(11, Rect::new(10.0, 10.0, 580.0, 780.0)), (10, Rect::new(610.0, 10.0, 580.0, 780.0))]
+        );
+        assert!(fx.iter().any(|e| matches!(e, Effect::Hotkeys(Some(_)))));
+        let v: serde_json::Value = serde_json::from_str(&r.answer(&Request::Tree).unwrap()).unwrap();
+        assert_eq!(v["data"]["enabled"], true);
+        assert_eq!(v["data"]["workspaces"][0]["layout"]["children"][0]["id"], 2);
+        let (_, fx) = r.run(&Command::Enable(crate::command::Toggle::Off));
+        assert!(fx.contains(&Effect::Hotkeys(None)));
+        assert!(writes(&fx).is_empty(), "switching off leaves windows where they are");
+    }
+
+    #[test]
+    fn locking_the_screen_keeps_windows_and_unlocking_rescans() {
+        let mut r = tiling();
+        let login = AppInfo { pid: 624, name: "loginwindow".into(), bundle_id: None, policy: AppPolicy::Accessory };
+        r.handle(Input::AppLaunched(login));
+        let fx = r.handle(Input::AppActivated(624));
+        assert!(r.locked());
+        assert!(fx.iter().all(|e| !matches!(e, Effect::SetFrames { .. })));
+        // Every app now reports no windows.
+        let fx = r.handle(snap(vec![]));
+        assert_eq!(r.model.windows.len(), 2);
+        assert_eq!(tiled(&r).len(), 2);
+        assert!(published(&fx).is_empty());
+        // An ordinary app coming to the front ends it.
+        let fx = r.handle(Input::AppActivated(1));
+        assert!(fx.contains(&Effect::RescanAll));
+        // The announcement alone also counts.
+        r.handle(Input::ScreenLocked(true));
+        assert!(r.locked());
+        let fx = r.handle(Input::ScreenLocked(false));
+        assert!(fx.contains(&Effect::RescanAll));
+        // A window really closed while locked goes on the first scan after.
+        r.handle(snap(vec![at(10, 600.0)]));
+        assert_eq!(r.model.windows.len(), 1);
+        assert_eq!(tiled(&r).len(), 1);
+    }
+
+    /// Fract's own time per command with 30 windows in 5 apps, from command
+    /// to the list of frames to write. Run with:
+    /// cargo test --release -p fract-core -- --ignored --nocapture command_time
+    #[test]
+    #[ignore]
+    fn command_time() {
+        let mut r = Reactor::new(Rules::builtin());
+        r.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        for pid in 1..=5 {
+            r.handle(Input::AppLaunched(app(pid, AppPolicy::Regular)));
+            let windows = (0..6).map(|i| at(pid as u32 * 100 + i, (pid * 6 + i as i32) as f64 * 10.0)).collect();
+            r.handle(Input::Snapshot {
+                pid,
+                result: Ok(AppSnapshot { windows, focused: Some(pid as u32 * 100), ..Default::default() }),
+            });
+        }
+        r.handle(Input::AppActivated(1));
+        r.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
+        let commands: Vec<Command> = [
+            "focus right",
+            "move right",
+            "resize smart +20",
+            "layout tiles horizontal vertical",
+            "join-with left",
+            "focus left",
+            "move up",
+            "swap down",
+        ]
+        .iter()
+        .map(|c| crate::command::parse(c).unwrap())
+        .collect();
+        let mut times = Vec::new();
+        for i in 0..4000 {
+            let t = std::time::Instant::now();
+            let _ = r.run(&commands[i % commands.len()]);
+            times.push(t.elapsed().as_secs_f64() * 1e6);
+            if i % 400 == 399 {
+                r.run(&Command::FlattenWorkspaceTree).0.unwrap();
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let pick = |q: f64| times[((times.len() as f64 * q) as usize).min(times.len() - 1)];
+        println!("30 windows: p50 {:.1} us, p99 {:.1} us, max {:.1} us", pick(0.5), pick(0.99), pick(1.0));
+        assert!(pick(0.99) < 10_000.0, "Fract's own time must stay under 10 ms");
+    }
+
+    fn cmd(r: &mut Reactor, line: &str) -> Vec<Effect> {
+        let (result, fx) = r.run(&crate::command::parse(line).unwrap());
+        result.unwrap_or_else(|e| panic!("{line}: {e}"));
+        fx
+    }
+
+    /// Bottom-right parking spot on SCREEN for a window of this size.
+    fn parked(width: f64, height: f64) -> Rect {
+        Rect::new(SCREEN.right() - 1.0, SCREEN.bottom() - 1.0, width, height)
+    }
+
+    #[test]
+    fn switching_workspaces_shows_the_new_windows_before_parking_the_old() {
+        let mut r = tiling();
+        // 11 (focused) goes to workspace 2; 10 fills workspace 1.
+        let fx = cmd(&mut r, "move-node-to-workspace 2");
+        // Parked at the size the app last reported (no rescan yet).
+        assert_eq!(writes(&fx), vec![(10, SCREEN), (11, parked(300.0, 300.0))]);
+        assert!(fx.contains(&Effect::Focus { pid: 1, native_id: 10 }));
+        snap_frames(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10);
+        let fx = cmd(&mut r, "workspace 2");
+        let w = writes(&fx);
+        assert_eq!(w, vec![(11, SCREEN), (10, parked(1200.0, 800.0))], "shown first, then parked");
+        assert!(fx.contains(&Effect::Focus { pid: 1, native_id: 11 }));
+        assert!(
+            published(&fx).iter().any(|e| matches!(e, Event::WorkspaceChanged { workspace, .. } if workspace == "2"))
+        );
+        snap_frames(&mut r, &[(10, parked(1200.0, 800.0)), (11, SCREEN)], 11);
+        let fx = cmd(&mut r, "workspace-back-and-forth");
+        assert_eq!(writes(&fx), vec![(10, SCREEN), (11, parked(1200.0, 800.0))]);
+        assert!(r.run(&crate::command::parse("workspace next").unwrap()).0.is_ok());
+    }
+
+    #[test]
+    fn focusing_a_window_on_a_hidden_workspace_shows_that_workspace() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 2");
+        snap_frames(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10);
+        // Later, Command-Tab brings window 11 to the front.
+        let mut later = Instant::now() + std::time::Duration::from_secs(1);
+        r.tiling.expire_focus(&r.model, later, &mut Vec::new());
+        later += std::time::Duration::from_millis(1);
+        let fx = r.handle_at(
+            Input::Snapshot {
+                pid: 1,
+                result: Ok(AppSnapshot {
+                    windows: vec![
+                        WindowInfo { frame: Some(SCREEN), ..win(10) },
+                        WindowInfo { frame: Some(parked(600.0, 800.0)), ..win(11) },
+                    ],
+                    focused: Some(11),
+                    ..Default::default()
+                }),
+            },
+            later,
+        );
+        assert_eq!(r.tiling.focused_workspace, "2");
+        assert_eq!(writes(&fx), vec![(11, SCREEN), (10, parked(1200.0, 800.0))]);
+    }
+
+    #[test]
+    fn the_state_file_restores_workspaces_after_a_crash_and_recovers_without_tiling() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 7");
+        let fx = snap_frames(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10);
+        let journal = r.tiling.journal(&r.model);
+        assert!(fx.iter().any(|e| matches!(e, Effect::SaveState(Some(_)))) || journal.workspaces.contains_key("7"));
+        let text = serde_json::to_string(&journal).unwrap();
+
+        // A fresh daemon, as after kill -9: the same windows, new Fract ids.
+        let mut fresh = started();
+        fresh.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        snap_frames(&mut fresh, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10);
+        fresh.tiling.restore_from = Some(serde_json::from_str(&text).unwrap());
+        let (result, fx) = fresh.run(&Command::Enable(crate::command::Toggle::On));
+        result.unwrap();
+        assert!(writes(&fx).is_empty(), "everything is already where it belongs: {fx:?}");
+        assert_eq!(fresh.tiling.workspace_of(WindowId(2)), Some("7"));
+
+        // Without tiling, the parked window is brought back instead.
+        let mut plain = started();
+        plain.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        snap_frames(&mut plain, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10);
+        let journal: Journal = serde_json::from_str(&text).unwrap();
+        let fx = plain.recover(Some(&journal), false);
+        assert_eq!(writes(&fx), vec![(11, Rect::new(300.0, 0.0, 600.0, 800.0))]);
+        assert!(fx.contains(&Effect::SaveState(None)));
+
+        // A window off screen that Fract never parked (another manager's, or
+        // the file is about other windows) is left alone...
+        let mut stranger = started();
+        stranger.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        snap_frames(&mut stranger, &[(10, SCREEN), (21, parked(600.0, 800.0))], 10);
+        assert!(writes(&stranger.recover(Some(&journal), false)).is_empty());
+        // ...unless the owner asks with fract recover.
+        assert_eq!(writes(&stranger.recover(None, true)).len(), 1);
+        // And nothing moves at all while another window manager runs.
+        stranger.handle(Input::OtherManager(Some("AeroSpace".into())));
+        let fx = stranger.recover(None, true);
+        assert!(writes(&fx).is_empty());
+        assert!(!fx.contains(&Effect::SaveState(None)), "the state file stays for later");
+    }
+
+    #[test]
+    fn switching_off_brings_parked_windows_back() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 2");
+        snap_frames(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10);
+        let (_, fx) = r.run(&Command::Enable(crate::command::Toggle::Off));
+        assert_eq!(writes(&fx), vec![(11, Rect::new(300.0, 0.0, 600.0, 800.0))]);
+        assert!(fx.contains(&Effect::SaveState(None)));
+    }
+
+    /// A snapshot of app 1 at a later time, with the app hidden or not.
+    fn snap_at(r: &mut Reactor, frames: &[(u32, Rect)], focused: u32, hidden: bool, at: Instant) -> Vec<Effect> {
+        let windows = frames.iter().map(|(n, f)| WindowInfo { frame: Some(*f), ..win(*n) }).collect();
+        r.handle_at(
+            Input::Snapshot {
+                pid: 1,
+                result: Ok(AppSnapshot { windows, focused: Some(focused), hidden, ..Default::default() }),
+            },
+            at,
+        )
+    }
+
+    #[test]
+    fn switching_off_brings_back_windows_of_hidden_apps_too() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 2");
+        let later = Instant::now() + std::time::Duration::from_secs(1);
+        // Command-H on the app while window 11 is parked.
+        snap_at(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10, true, later);
+        let (_, fx) = r.run_at(&Command::Enable(crate::command::Toggle::Off), later);
+        assert_eq!(writes(&fx), vec![(11, Rect::new(300.0, 0.0, 600.0, 800.0))]);
+    }
+
+    #[test]
+    fn a_floating_window_brought_back_does_not_snap_back_when_dragged() {
+        let mut r = tiling();
+        cmd(&mut r, "layout floating");
+        let spot = Rect::new(100.0, 100.0, 300.0, 300.0);
+        let t = |s| Instant::now() + std::time::Duration::from_secs(s);
+        snap_at(&mut r, &[(10, SCREEN), (11, spot)], 11, false, t(1));
+        r.run_at(&crate::command::parse("move-node-to-workspace 2").unwrap(), t(2)).0.unwrap();
+        snap_at(&mut r, &[(10, SCREEN), (11, parked(300.0, 300.0))], 10, false, t(3));
+        let (_, fx) = r.run_at(&crate::command::parse("workspace 2").unwrap(), t(4));
+        assert!(writes(&fx).contains(&(11, spot)), "back where it was: {fx:?}");
+        // The user drags it elsewhere and lets go: it stays there.
+        let dragged = Rect::new(500.0, 200.0, 300.0, 300.0);
+        snap_at(&mut r, &[(10, parked(1200.0, 800.0)), (11, dragged)], 11, false, t(5));
+        let fx = r.handle_at(Input::MouseUp, t(6));
+        assert!(writes(&fx).iter().all(|(n, _)| *n != 11), "{fx:?}");
+    }
+
+    #[test]
+    fn command_tab_to_a_scratchpad_window_summons_it() {
+        let mut r = tiling();
+        cmd(&mut r, "scratchpad");
+        let later = Instant::now() + std::time::Duration::from_secs(1);
+        snap_at(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 11, false, later);
+        assert_eq!(r.tiling.focused_workspace, "1");
+        assert_eq!(r.tiling.workspace_of(WindowId(2)), Some("1"));
+        assert!(r.tiling.monitors.iter().all(|m| m.workspace != crate::tiling::SCRATCHPAD));
+    }
+
+    #[test]
+    fn window_rules_float_and_place_new_windows() {
+        let mut r = tiling();
+        r.set_config(
+            Config::parse(
+                "[[on-window-detected]]\nif.window-title-regex-substring = 'window 12'\n\
+                 run = ['layout floating', 'move-node-to-workspace 5']\n",
+            )
+            .unwrap(),
+        );
+        let left = Rect::new(0.0, 0.0, 600.0, 800.0);
+        let right = Rect::new(600.0, 0.0, 600.0, 800.0);
+        snap_frames(&mut r, &[(11, left), (10, right), (12, Rect::new(100.0, 100.0, 300.0, 200.0))], 11);
+        let id = r.model.by_native[&(1, 12)];
+        assert_eq!(r.tiling.workspace_of(id), Some("5"));
+        assert_eq!(r.model.windows[&id].effective_class(), Class::Float);
+        assert_eq!(tiled(&r).len(), 2);
+    }
+
+    #[test]
+    fn rules_wait_for_a_late_title() {
+        let mut r = tiling();
+        r.set_config(
+            Config::parse(
+                "[[on-window-detected]]\nif.app-id = 'com.example.app1'\n\
+                 if.window-title-regex-substring = '(?i)sign in'\nrun = 'layout floating'\n",
+            )
+            .unwrap(),
+        );
+        let t0 = Instant::now();
+        let at_ms = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let snap_titled = |r: &mut Reactor, extra: Vec<WindowInfo>, when| {
+            let mut windows = vec![
+                WindowInfo { frame: Some(Rect::new(0.0, 0.0, 600.0, 800.0)), ..win(11) },
+                WindowInfo { frame: Some(Rect::new(600.0, 0.0, 600.0, 800.0)), ..win(10) },
+            ];
+            windows.extend(extra);
+            r.handle_at(
+                Input::Snapshot {
+                    pid: 1,
+                    result: Ok(AppSnapshot { windows, focused: Some(11), ..Default::default() }),
+                },
+                when,
+            )
+        };
+        let untitled =
+            |n| WindowInfo { title: "Untitled".into(), frame: Some(Rect::new(100.0, 100.0, 400.0, 500.0)), ..win(n) };
+        // The popup opens untitled: it waits, and a wake-up is asked for.
+        let fx = snap_titled(&mut r, vec![untitled(12)], at_ms(0));
+        assert!(writes(&fx).is_empty(), "no split while waiting: {fx:?}");
+        assert!(fx.iter().any(|e| matches!(e, Effect::WakeAfter(_))));
+        // 200 ms later its title arrives: it floats, the others never moved.
+        let fx =
+            snap_titled(&mut r, vec![WindowInfo { title: "Sign in - Accounts".into(), ..untitled(12) }], at_ms(200));
+        let id = r.model.by_native[&(1, 12)];
+        assert_eq!(r.model.windows[&id].effective_class(), Class::Float);
+        assert!(writes(&fx).iter().all(|(n, _)| *n == 12 || *n == 0), "{fx:?}");
+        // A normal page that never gets a title in time is tiled after the wait.
+        snap_titled(&mut r, vec![untitled(13)], at_ms(300));
+        assert_eq!(tiled(&r).len(), 2);
+        let fx = r.handle_at(Input::Tick, at_ms(1900));
+        assert_eq!(tiled(&r).len(), 3, "{fx:?}");
+    }
+
+    #[test]
+    fn binding_modes_switch_the_key_table() {
+        let mut r = tiling();
+        let fx = cmd(&mut r, "mode service");
+        let Some(Effect::Hotkeys(Some(table))) = fx.iter().find(|e| matches!(e, Effect::Hotkeys(_))) else {
+            panic!("{fx:?}")
+        };
+        assert_eq!(table.find(53, 0).map(<[Command]>::len), Some(2), "esc reloads and returns to main");
+        assert!(r.run(&crate::command::parse("mode nowhere").unwrap()).0.is_err());
+    }
+
+    #[test]
+    fn the_scratchpad_sends_and_summons_a_window() {
+        let mut r = tiling();
+        cmd(&mut r, "scratchpad");
+        assert_eq!(r.tiling.workspace_of(WindowId(2)), Some(crate::tiling::SCRATCHPAD));
+        snap_frames(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10);
+        let fx = cmd(&mut r, "scratchpad");
+        assert_eq!(r.tiling.workspace_of(WindowId(2)), Some("1"));
+        assert!(fx.contains(&Effect::Focus { pid: 1, native_id: 11 }));
+        assert!(writes(&fx).contains(&(11, Rect::new(300.0, 0.0, 600.0, 800.0))), "centred: {fx:?}");
+        cmd(&mut r, "scratchpad");
+        assert_eq!(r.tiling.workspace_of(WindowId(2)), Some(crate::tiling::SCRATCHPAD));
+    }
+
+    #[test]
+    fn close_all_but_current_and_shell_commands() {
+        let mut r = tiling();
+        let fx = cmd(&mut r, "close-all-windows-but-current");
+        assert_eq!(fx, vec![Effect::Close { pid: 1, native_id: 10 }]);
+        let fx = cmd(&mut r, "volume set 0");
+        assert!(matches!(&fx[0], Effect::Spawn(args) if args[0] == "/usr/bin/osascript"));
+    }
+
+    #[test]
+    fn excluded_apps_pause_the_bindings() {
+        let mut r = tiling();
+        r.set_config(Config::parse("exclude-bindings-for-apps = ['com.example.app2']").unwrap());
+        r.handle(Input::AppLaunched(app(2, AppPolicy::Regular)));
+        let fx = r.handle(Input::AppActivated(2));
+        assert!(fx.contains(&Effect::BindingsPaused(true)));
+        let fx = r.handle(Input::AppActivated(1));
+        assert!(fx.contains(&Effect::BindingsPaused(false)));
     }
 
     #[test]

@@ -1,34 +1,63 @@
 //! The daemon: wires macOS events, app threads, the reactor and the socket.
 //!
 //! Threads:
-//! - main: AppKit's run loop, only so NSWorkspace can deliver app launch,
-//!   quit and activation notifications.
+//! - main: AppKit's run loop, only so NSWorkspace and NSScreen can deliver
+//!   app, screen and mouse-up notifications.
 //! - reactor: owns the model. Everything reaches it through one channel, and
 //!   it never waits on another process.
-//! - one per watched app: Accessibility reads for that app only.
+//! - one per watched app: Accessibility reads and writes for that app only.
+//! - event tap: key bindings, only while Fract manages windows.
+//! - config watch: tells the reactor when the config file changed.
+//! - manager watch: while tiling is on, checks every two seconds whether
+//!   another window manager started (NSWorkspace does not announce menu bar
+//!   apps such as AeroSpace).
 //! - socket: accepts clients; one short-lived thread per client.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fract_core::classify::Rules;
+use fract_core::command::{self, Command};
+use fract_core::config::Config;
 use fract_core::ipc::{Request, error_line, event_line, ok_line};
-use fract_core::model::WindowId;
+use fract_core::model::{AppState, WindowId};
 use fract_core::reactor::{Effect, Input, Reactor};
-use fract_macos::app_thread::{AppThread, Command, Sink};
-use fract_macos::{log, workspace};
+use fract_core::tiling::Journal;
+use fract_macos::app_thread::{AppThread, Command as AppCommand, Sink};
+use fract_macos::tap::{self, CommandSink};
+use fract_macos::{display, log, processes, workspace};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
-use crate::{paths, server};
+use crate::{config_watch, paths, server};
 
 /// How often every app is rescanned even without notifications, to catch any
 /// change a notification missed. Measured cost: about 0.2% of one core with a
 /// one-second interval over 13 apps, so five seconds is negligible.
 const SAFETY_RESCAN: Duration = Duration::from_secs(5);
+
+/// How often the process table is checked for another window manager while
+/// Fract tiles. One check takes well under a millisecond.
+const MANAGER_CHECK: Duration = Duration::from_secs(2);
+
+/// Tiling is on; read by the manager watch thread.
+static TILING_ON: AtomicBool = AtomicBool::new(false);
+
+/// The reactor runs, so a quit must go through it (to unpark windows).
+static REACTOR_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Bumped on every state file write, so a deletion that waited for apps to
+/// confirm cannot remove a newer file.
+static STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// How long a quit or `enable off` waits for apps to confirm they moved
+/// their windows back before giving up (the state file then stays).
+const CONFIRM_WAIT: Duration = Duration::from_secs(3);
 
 /// Everything the reactor thread receives.
 pub enum Msg {
@@ -36,15 +65,71 @@ pub enum Msg {
     /// A client request; the reply line goes to the sender. For `subscribe`,
     /// the sender stays registered and receives every event line.
     Request(Request, Sender<String>),
+    /// A key binding was pressed, at this time: its commands, in order.
+    Hotkey(Vec<Command>, Instant),
+    /// A signal asked the daemon to quit (SIGTERM, SIGINT, SIGHUP).
+    Shutdown(String),
+    /// The config file (or its folder) changed on disk.
+    ConfigChanged,
+    /// Every app running at startup has been reported.
+    StartupListed,
 }
 
-pub fn run() -> i32 {
+struct Options {
+    /// Log how long each command takes, from request to frames written.
+    timing: bool,
+    config: PathBuf,
+}
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let mut opts = Options { timing: false, config: paths::config() };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--timing" => opts.timing = true,
+            "--config" => opts.config = it.next().ok_or("--config needs a path")?.into(),
+            other => return Err(format!("unknown daemon option {other:?}")),
+        }
+    }
+    Ok(opts)
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let opts = match options(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("fract daemon: {e}");
+            return 2;
+        }
+    };
     fract_macos::log::init(&paths::log());
     log!("fract {} daemon starting (pid {})", env!("CARGO_PKG_VERSION"), std::process::id());
+    // Quit signals are taken by one thread (below), so a quit can first
+    // bring every parked window back. Blocked before any thread starts, so
+    // every thread inherits the mask.
+    let quit_signals = block_quit_signals();
     let Some(mtm) = MainThreadMarker::new() else {
         log!("the daemon must run on the main thread");
         return 1;
     };
+    let (tx, rx) = mpsc::channel::<Msg>();
+    {
+        let tx = tx.clone();
+        thread::Builder::new()
+            .name("signals".into())
+            .spawn(move || {
+                let mut signal = 0;
+                if unsafe { libc::sigwait(&quit_signals, &mut signal) } == 0 {
+                    if !REACTOR_RUNNING.load(Ordering::Relaxed) {
+                        // Still waiting for the permission: nothing is parked.
+                        log!("quitting (signal {signal}) before managing anything");
+                        std::process::exit(0);
+                    }
+                    let _ = tx.send(Msg::Shutdown(format!("signal {signal}")));
+                }
+            })
+            .expect("spawn signal thread");
+    }
     wait_for_trust();
 
     let socket = paths::socket();
@@ -57,33 +142,211 @@ pub fn run() -> i32 {
     };
     log!("listening on {}", socket.display());
 
-    let (tx, rx) = mpsc::channel::<Msg>();
     let sink: Sink = {
         let tx = tx.clone();
         Arc::new(move |input| {
             let _ = tx.send(Msg::Input(input));
         })
     };
+    let hotkeys: CommandSink = {
+        let tx = tx.clone();
+        Arc::new(move |commands| {
+            let _ = tx.send(Msg::Hotkey(commands, Instant::now()));
+        })
+    };
+    let journal = read_journal();
     // Subscribe before listing, so an app that starts in between is not lost;
     // the reactor ignores the duplicate.
     let _observers = workspace::observe(sink.clone());
+    let _display = display::observe(sink.clone(), mtm);
+    sink(display::screens(mtm));
+    sink(Input::OtherManager(processes::other_window_manager().map(String::from)));
     for app in workspace::running_apps() {
         sink(Input::AppLaunched(app));
     }
     if let Some(pid) = workspace::frontmost_pid() {
         sink(Input::AppActivated(pid));
     }
+    let _ = tx.send(Msg::StartupListed);
+    watch_managers(sink.clone());
+    {
+        let tx = tx.clone();
+        config_watch::spawn(opts.config.clone(), move || {
+            let _ = tx.send(Msg::ConfigChanged);
+        });
+    }
     server::serve(listener, tx);
-    let reactor_sink = sink.clone();
-    thread::Builder::new()
-        .name("reactor".into())
-        .spawn(move || reactor_loop(rx, reactor_sink))
-        .expect("spawn reactor thread");
+    let daemon = Daemon {
+        reactor: Reactor::new(Rules::builtin()),
+        threads: HashMap::new(),
+        subscribers: Vec::new(),
+        sink: sink.clone(),
+        hotkeys,
+        timing: opts.timing,
+        config_path: opts.config,
+        config_text: None,
+        enable_when_scanned: false,
+        listed: false,
+        journal,
+    };
+    thread::Builder::new().name("reactor".into()).spawn(move || daemon.run(rx)).expect("spawn reactor thread");
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.run();
     0
+}
+
+fn block_quit_signals() -> libc::sigset_t {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+/// The state file a previous run left, if any.
+fn read_journal() -> Option<Journal> {
+    let text = std::fs::read_to_string(paths::state()).ok()?;
+    match serde_json::from_str::<Journal>(&text) {
+        Ok(j) if j.boot_time.is_some() && j.boot_time != boot_time() => {
+            // Process ids repeat after a restart of the Mac; the file could
+            // name unrelated windows.
+            log!("ignoring the state file of an earlier boot");
+            None
+        }
+        Ok(j) => {
+            log!("found the state file of a previous run");
+            Some(j)
+        }
+        Err(e) => {
+            log!("ignoring an unreadable state file: {e}");
+            None
+        }
+    }
+}
+
+/// When the Mac started, in seconds since 1970.
+fn boot_time() -> Option<u64> {
+    let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::timeval>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    let ok = unsafe {
+        libc::sysctl(mib.as_mut_ptr(), 2, (&mut tv as *mut libc::timeval).cast(), &mut size, std::ptr::null_mut(), 0)
+    } == 0;
+    ok.then_some(tv.tv_sec as u64)
+}
+
+/// Writes the state file atomically (a crash mid-write leaves the old one),
+/// or deletes it.
+fn write_journal(journal: Option<&Journal>) {
+    let path = paths::state();
+    STATE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let result = match journal {
+        Some(j) => {
+            use std::io::Write as _;
+            let tmp = path.with_extension("json.tmp");
+            let j = Journal { boot_time: boot_time(), ..j.clone() };
+            serde_json::to_vec(&j).map_err(std::io::Error::other).and_then(|bytes| {
+                let mut file = std::fs::File::create(&tmp)?;
+                file.write_all(&bytes)?;
+                // On disk before the rename, so a power cut leaves the old
+                // file or the new one, never an empty one.
+                file.sync_all()?;
+                std::fs::rename(&tmp, &path)
+            })
+        }
+        None => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    if let Err(e) = result {
+        log!("cannot write the state file {}: {e}", path.display());
+    }
+}
+
+/// Splits effects into frame writes, whether the state file should be
+/// dropped, and everything else.
+#[allow(clippy::type_complexity)]
+fn split_unpark(fx: Vec<Effect>) -> (Vec<(i32, Vec<(u32, fract_core::model::Rect)>)>, bool, Vec<Effect>) {
+    let mut writes = Vec::new();
+    let mut forget = false;
+    let mut rest = Vec::new();
+    for effect in fx {
+        match effect {
+            Effect::SetFrames { pid, frames } => writes.push((pid, frames)),
+            Effect::SaveState(None) => forget = true,
+            other => rest.push(other),
+        }
+    }
+    (writes, forget, rest)
+}
+
+/// Waits (up to `CONFIRM_WAIT`) for every app to report its moves succeeded.
+fn wait_confirmed(confirmations: Vec<Receiver<bool>>) -> bool {
+    let deadline = Instant::now() + CONFIRM_WAIT;
+    let mut all = true;
+    for rx in confirmations {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if rx.recv_timeout(left) != Ok(true) {
+            all = false;
+        }
+    }
+    if !all {
+        log!("not every app confirmed moving its windows back; the state file stays for the next start");
+    }
+    all
+}
+
+/// Starts a program without waiting for it; a thread reaps it.
+fn spawn(args: &[String]) {
+    let Some((program, rest)) = args.split_first() else { return };
+    let child = std::process::Command::new(program)
+        .args(rest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            let program = program.clone();
+            let _ = thread::Builder::new().name("child".into()).spawn(move || {
+                if let Ok(status) = child.wait()
+                    && !status.success()
+                {
+                    log!("{program} ended with {status}");
+                }
+            });
+        }
+        Err(e) => log!("cannot start {program}: {e}"),
+    }
+}
+
+/// While tiling is on, reports another window manager starting or quitting.
+fn watch_managers(sink: Sink) {
+    let spawned = thread::Builder::new().name("manager watch".into()).spawn(move || {
+        let mut last: Option<Option<&str>> = None;
+        loop {
+            thread::sleep(MANAGER_CHECK);
+            if !TILING_ON.load(Ordering::Relaxed) {
+                last = None;
+                continue;
+            }
+            let now = processes::other_window_manager();
+            if last != Some(now) {
+                last = Some(now);
+                sink(Input::OtherManager(now.map(String::from)));
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log!("cannot start the window manager watch: {e}");
+    }
 }
 
 /// Waits until the user switches Fract on in the Accessibility settings.
@@ -102,59 +365,324 @@ fn wait_for_trust() {
     log!("Accessibility permission granted");
 }
 
-fn reactor_loop(rx: Receiver<Msg>, sink: Sink) {
-    let mut reactor = Reactor::new(Rules::builtin());
-    let mut threads: HashMap<i32, AppThread> = HashMap::new();
-    let mut subscribers: Vec<Sender<String>> = Vec::new();
-    for msg in rx {
-        match msg {
-            Msg::Input(input) => {
-                for effect in reactor.handle(input) {
-                    match effect {
-                        Effect::StartApp(info) => {
-                            let pid = info.pid;
-                            threads.insert(pid, AppThread::spawn(info, sink.clone(), SAFETY_RESCAN));
+/// The reactor thread's state: the reactor plus what carries out its effects.
+struct Daemon {
+    reactor: Reactor,
+    threads: HashMap<i32, AppThread>,
+    subscribers: Vec<Sender<String>>,
+    sink: Sink,
+    hotkeys: CommandSink,
+    timing: bool,
+    config_path: PathBuf,
+    /// The text of the config file last loaded (`Some(None)`: no file), to
+    /// skip reloads that change nothing. `None` until the first load.
+    config_text: Option<Option<String>>,
+    /// `start-enabled` is set: switch tiling on once every app has been scanned,
+    /// so the first layout follows the windows' screen order.
+    enable_when_scanned: bool,
+    /// Every app running at startup has been reported to the reactor.
+    listed: bool,
+    /// The state file of the previous run, used once every app is scanned.
+    journal: Option<Journal>,
+}
+
+impl Daemon {
+    fn run(mut self, rx: Receiver<Msg>) {
+        REACTOR_RUNNING.store(true, Ordering::Relaxed);
+        let _ = self.reload_config();
+        self.enable_when_scanned = self.reactor.tiling.config.start_enabled;
+        for msg in rx {
+            match msg {
+                Msg::Input(input) => {
+                    let fx = self.reactor.handle(input);
+                    self.apply(fx, None);
+                    self.maybe_start();
+                }
+                Msg::Hotkey(commands, pressed) => {
+                    for command in &commands {
+                        if let Err(e) = self.run_command(command, pressed) {
+                            log!("key binding {command:?}: {e}");
+                            break;
                         }
-                        Effect::StopApp(pid) => {
-                            if let Some(t) = threads.remove(&pid) {
-                                t.send(Command::Stop);
-                            }
-                        }
-                        Effect::Publish(event) => {
-                            let line = event_line(&event);
-                            subscribers.retain(|s| s.send(line.clone()).is_ok());
-                        }
-                        Effect::Log(message) => log!("{message}"),
                     }
                 }
+                Msg::Shutdown(why) => self.shutdown(&why),
+                Msg::ConfigChanged => {
+                    let _ = self.reload_config();
+                }
+                Msg::StartupListed => {
+                    self.listed = true;
+                    self.maybe_start();
+                }
+                Msg::Request(request, reply) => self.request(request, reply),
             }
-            Msg::Request(Request::Subscribe, reply) => {
-                if reply.send(ok_line(reactor.model.tree())).is_ok() {
-                    subscribers.push(reply);
+        }
+    }
+
+    /// Once every app has been listed and scanned: switch tiling on if
+    /// `start-enabled` is set (restoring the previous run's workspaces), and
+    /// otherwise bring back any window a previous run left parked.
+    fn maybe_start(&mut self) {
+        let scanning = self.reactor.model.apps.values().any(|a| a.state == AppState::Scanning);
+        if !self.listed || scanning || (!self.enable_when_scanned && self.journal.is_none()) {
+            return;
+        }
+        if self.reactor.locked() {
+            return; // at login or after a crash while locked: try again once unlocked
+        }
+        self.refresh_other_manager();
+        let journal = self.journal.take();
+        if std::mem::take(&mut self.enable_when_scanned) {
+            self.reactor.tiling.restore_from = journal.clone();
+            match self.run_command(&Command::Enable(command::Toggle::On), Instant::now()) {
+                Ok(()) => return,
+                Err(e) => log!("start-enabled is set, but tiling stays off: {e}"),
+            }
+            self.reactor.tiling.restore_from = None;
+        }
+        if journal.is_some() {
+            let fx = self.reactor.recover(journal.as_ref(), false);
+            self.apply(fx, None);
+        }
+    }
+
+    /// Looks for another window manager now (the watch only runs while
+    /// tiling is on).
+    fn refresh_other_manager(&mut self) {
+        let fx = self.reactor.handle(Input::OtherManager(processes::other_window_manager().map(String::from)));
+        self.apply(fx, None);
+    }
+
+    /// Brings every parked window back, waits (briefly) for the apps to move
+    /// them, and quits. A clean exit, so launchd does not restart it.
+    fn shutdown(&mut self, why: &str) -> ! {
+        log!("quitting ({why})");
+        let mut fx = Vec::new();
+        if self.reactor.tiling.enabled {
+            fx = self.reactor.run(&Command::Enable(command::Toggle::Off)).1;
+        }
+        let (writes, forget, rest) = split_unpark(fx);
+        for effect in rest {
+            if let Effect::SaveState(Some(j)) = effect {
+                write_journal(Some(&j));
+            }
+        }
+        let confirmations = self.send_confirmed(writes);
+        if forget && wait_confirmed(confirmations) {
+            write_journal(None);
+        }
+        log!("bye");
+        std::process::exit(0);
+    }
+
+    /// Sends frame writes that report back when done.
+    fn send_confirmed(&self, writes: Vec<(i32, Vec<(u32, fract_core::model::Rect)>)>) -> Vec<Receiver<bool>> {
+        let mut confirmations = Vec::new();
+        for (pid, frames) in writes {
+            let (done_tx, done_rx) = mpsc::channel();
+            if self
+                .threads
+                .get(&pid)
+                .is_some_and(|t| t.send(AppCommand::SetFrames { frames, issued: None, done: Some(done_tx) }))
+            {
+                confirmations.push(done_rx);
+            } else {
+                // No thread to move this app's windows: they stay parked.
+                let (failed_tx, failed_rx) = mpsc::channel();
+                let _ = failed_tx.send(false);
+                confirmations.push(failed_rx);
+            }
+        }
+        confirmations
+    }
+
+    fn run_command(&mut self, command: &Command, issued: Instant) -> Result<(), String> {
+        if *command == Command::ReloadConfig {
+            return self.reload_config();
+        }
+        if matches!(command, Command::Enable(_)) && !matches!(command, Command::Enable(command::Toggle::Off)) {
+            // Look again right now: the last report may be two seconds old.
+            let fx = self.reactor.handle(Input::OtherManager(processes::other_window_manager().map(String::from)));
+            self.apply(fx, None);
+        }
+        let (result, fx) = self.reactor.run(command);
+        if self.timing {
+            log!("timing: {command:?} took {:.3} ms in Fract", issued.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.apply(fx, Some(issued));
+        result
+    }
+
+    /// Reads the config file and switches to it. A missing file means the
+    /// built-in config; a broken one keeps the config in use.
+    fn reload_config(&mut self) -> Result<(), String> {
+        let text = match std::fs::read_to_string(&self.config_path) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                let msg = format!("cannot read {}: {e}", self.config_path.display());
+                log!("{msg}");
+                return Err(msg);
+            }
+        };
+        if self.config_text.as_ref() == Some(&text) {
+            return Ok(());
+        }
+        let config = match &text {
+            Some(t) => Config::parse(t).map_err(|e| format!("{}: {e}", self.config_path.display())),
+            None => Ok(Config::builtin()),
+        };
+        match config {
+            Ok(config) => {
+                log!(
+                    "config: {} ({} key bindings)",
+                    if text.is_some() { self.config_path.display().to_string() } else { "built-in".into() },
+                    config.modes.values().map(|b| b.len()).sum::<usize>()
+                );
+                self.config_text = Some(text);
+                let fx = self.reactor.set_config(config);
+                self.apply(fx, None);
+                Ok(())
+            }
+            Err(e) => {
+                log!("config not loaded, keeping the previous one: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    fn request(&mut self, request: Request, reply: Sender<String>) {
+        match request {
+            Request::Subscribe => {
+                if reply.send(ok_line(self.reactor.tree())).is_ok() {
+                    self.subscribers.push(reply);
                 }
             }
-            Msg::Request(Request::DebugWindow { window_id }, reply) => {
-                let Some(window) = reactor.model.windows.get(&WindowId(window_id)) else {
-                    let _ = reply.send(error_line(&format!("no window with id {window_id}; see fract list-windows")));
-                    continue;
+            Request::Run { args } => {
+                let words: Vec<&str> = args.iter().map(String::as_str).collect();
+                let line = match command::parse_words(&words).and_then(|c| self.run_command(&c, Instant::now())) {
+                    Ok(()) => ok_line(serde_json::Value::Null),
+                    Err(e) => error_line(&e),
                 };
-                let app = reactor.model.apps.get(&window.pid);
+                let _ = reply.send(line);
+            }
+            Request::DebugWindow { window_id } => {
+                let model = &self.reactor.model;
+                let Some(window) = model.windows.get(&WindowId(window_id)) else {
+                    let _ = reply.send(error_line(&format!("no window with id {window_id}; see fract list-windows")));
+                    return;
+                };
+                let app = model.apps.get(&window.pid);
                 let extra = serde_json::json!({
-                    "window": reactor.model.window_view(window),
-                    "app": app.map(|a| reactor.model.app_view(a)),
+                    "window": model.window_view(window),
+                    "app": app.map(|a| model.app_view(a)),
                     "app-focused": app.is_some_and(|a| a.focused == Some(window.info.native_id)),
                     "settled": window.settled,
                     "read": window.info,
                 });
-                let command = Command::Dump { native_id: window.info.native_id, extra, reply: reply.clone() };
-                if !threads.get(&window.pid).is_some_and(|t| t.send(command)) {
+                let command = AppCommand::Dump { native_id: window.info.native_id, extra, reply: reply.clone() };
+                if !self.threads.get(&window.pid).is_some_and(|t| t.send(command)) {
                     let _ = reply.send(error_line("the app's thread is not running"));
                 }
             }
-            Msg::Request(request, reply) => {
-                let line = reactor.answer(&request).unwrap_or_else(|| error_line("unsupported request"));
+            Request::Recover => {
+                self.refresh_other_manager();
+                let line = if self.reactor.tiling.enabled {
+                    error_line(
+                        "tiling is on and parks windows on purpose; run fract enable off to bring every window back",
+                    )
+                } else {
+                    let fx = self.reactor.recover(None, true);
+                    let moved = fx.iter().filter(|e| matches!(e, Effect::SetFrames { .. })).count();
+                    self.apply(fx, None);
+                    ok_line(serde_json::json!({ "apps": moved }))
+                };
                 let _ = reply.send(line);
             }
+            Request::Quit => {
+                let _ = reply.send(ok_line(serde_json::Value::Null));
+                self.shutdown("quit request");
+            }
+            other => {
+                if matches!(other, Request::Ping | Request::Tree) && !self.reactor.tiling.enabled {
+                    // The watch only runs while tiling is on; look now.
+                    self.refresh_other_manager();
+                }
+                let line = self.reactor.answer(&other).unwrap_or_else(|| error_line("unsupported request"));
+                let _ = reply.send(line);
+            }
+        }
+    }
+
+    /// Carries out the reactor's effects. `issued` is when the command that
+    /// caused them arrived, for `--timing`. When the effects bring every
+    /// window back and drop the state file (`enable off`), the file is
+    /// deleted only after the apps confirm the moves.
+    fn apply(&mut self, fx: Vec<Effect>, issued: Option<Instant>) {
+        let fx = if fx.contains(&Effect::SaveState(None)) {
+            let (writes, _, rest) = split_unpark(fx);
+            let confirmations = self.send_confirmed(writes);
+            let generation = STATE_GENERATION.load(Ordering::SeqCst);
+            let _ = thread::Builder::new().name("forget state".into()).spawn(move || {
+                if wait_confirmed(confirmations) && STATE_GENERATION.load(Ordering::SeqCst) == generation {
+                    write_journal(None);
+                }
+            });
+            rest
+        } else {
+            fx
+        };
+        TILING_ON.store(self.reactor.tiling.enabled, Ordering::Relaxed);
+        for effect in fx {
+            match effect {
+                Effect::StartApp(info) => {
+                    let pid = info.pid;
+                    self.threads.insert(pid, AppThread::spawn(info, self.sink.clone(), SAFETY_RESCAN));
+                }
+                Effect::StopApp(pid) => {
+                    if let Some(t) = self.threads.remove(&pid) {
+                        t.send(AppCommand::Stop);
+                    }
+                }
+                Effect::Publish(event) => {
+                    let line = event_line(&event);
+                    self.subscribers.retain(|s| s.send(line.clone()).is_ok());
+                }
+                Effect::Log(message) => log!("{message}"),
+                Effect::SetFrames { pid, frames } => {
+                    let issued = issued.filter(|_| self.timing);
+                    self.send(pid, AppCommand::SetFrames { frames, issued, done: None });
+                }
+                Effect::SaveState(journal) => write_journal(journal.as_ref()),
+                Effect::MoveMouse { x, y, unless_inside } => display::move_mouse(x, y, unless_inside),
+                Effect::Spawn(args) => spawn(&args),
+                Effect::BindingsPaused(paused) => tap::set_paused(paused),
+                Effect::WakeAfter(after) => {
+                    let sink = self.sink.clone();
+                    let _ = thread::Builder::new().name("wake".into()).spawn(move || {
+                        thread::sleep(after);
+                        sink(Input::Tick);
+                    });
+                }
+                Effect::Focus { pid, native_id } => self.send(pid, AppCommand::Focus(native_id)),
+                Effect::RescanAll => {
+                    for t in self.threads.values() {
+                        t.send(AppCommand::Rescan);
+                    }
+                }
+                Effect::Close { pid, native_id } => self.send(pid, AppCommand::Close(native_id)),
+                Effect::Hotkeys(bindings) => {
+                    if let Err(e) = tap::set_bindings(bindings, &self.hotkeys) {
+                        log!("key bindings are off: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn send(&self, pid: i32, command: AppCommand) {
+        if !self.threads.get(&pid).is_some_and(|t| t.send(command)) {
+            log!("no thread for app {pid}; dropped a window command");
         }
     }
 }

@@ -158,6 +158,59 @@ pub fn read_window(win: &AXUIElement, native_id: u32) -> WindowInfo {
     }
 }
 
+fn set(el: &AXUIElement, name: &str, value: &CFType) -> AXError {
+    unsafe { el.set_attribute_value(&CFString::from_str(name), value) }
+}
+
+pub fn set_bool(el: &AXUIElement, name: &str, value: bool) -> AXError {
+    set(el, name, CFBoolean::new(value))
+}
+
+pub fn perform(el: &AXUIElement, action: &str) -> AXError {
+    unsafe { el.perform_action(&CFString::from_str(action)) }
+}
+
+fn set_point(el: &AXUIElement, mut p: CGPoint) -> AXError {
+    match unsafe { AXValue::new(AXValueType::CGPoint, NonNull::from(&mut p).cast()) } {
+        Some(v) => set(el, "AXPosition", &v),
+        None => AXError::Failure,
+    }
+}
+
+fn set_size(el: &AXUIElement, mut s: CGSize) -> AXError {
+    match unsafe { AXValue::new(AXValueType::CGSize, NonNull::from(&mut s).cast()) } {
+        Some(v) => set(el, "AXSize", &v),
+        None => AXError::Failure,
+    }
+}
+
+/// Moves and resizes a window. Size, position, then size again, as
+/// AeroSpace does: apps limit the size by the screen edge they are near, so
+/// the second size write lands once the window is in place. Returns the
+/// first error.
+pub fn set_frame(win: &AXUIElement, r: Rect) -> AXError {
+    let size = CGSize::new(r.width, r.height);
+    let errors = [set_size(win, size), set_point(win, CGPoint::new(r.x, r.y)), set_size(win, size)];
+    errors.into_iter().find(|e| *e != AXError::Success).unwrap_or(AXError::Success)
+}
+
+/// Makes the window its app's main window, raises it, and brings the app to
+/// the front, using only Accessibility calls.
+pub fn focus(app: &AXUIElement, win: &AXUIElement) -> AXError {
+    let main = set_bool(win, "AXMain", true);
+    let raise = perform(win, "AXRaise");
+    let front = set_bool(app, "AXFrontmost", true);
+    [front, raise, main].into_iter().find(|e| *e != AXError::Success).unwrap_or(AXError::Success)
+}
+
+/// Presses the window's close button, as a click would.
+pub fn close(win: &AXUIElement) -> AXError {
+    match attr(win, "AXCloseButton").ok().and_then(|b| b.downcast::<AXUIElement>().ok()) {
+        Some(button) => perform(&button, "AXPress"),
+        None => AXError::NoValue,
+    }
+}
+
 /// Turns a failed `AXWindows` read into what it means for the app.
 pub fn scan_error(err: AXError, pid: i32) -> Option<ScanError> {
     let alive = crate::process_exists(pid);

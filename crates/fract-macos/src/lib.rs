@@ -5,11 +5,17 @@
 //! - [`app_thread`]: one thread per app that watches it and reports snapshots.
 //! - [`workspace`]: app launch, quit and activation from NSWorkspace.
 //! - [`window_list`]: the window server's own list, used to audit Fract.
+//! - [`display`]: the usable screen area, screen changes and mouse-up.
+//! - [`tap`]: key bindings through an event tap.
+//! - [`processes`]: finds other window managers in the process table.
 //! - [`log`]: the daemon log.
 
 pub mod app_thread;
 pub mod ax;
+pub mod display;
 pub mod log;
+pub mod processes;
+pub mod tap;
 pub mod window_list;
 pub mod workspace;
 

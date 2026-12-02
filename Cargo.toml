@@ -15,15 +15,16 @@ fract-core = { path = "crates/fract-core" }
 fract-macos = { path = "crates/fract-macos" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
+regex-lite = "0.1.9"
 toml = "1.2.1"
 libc = "0.2.191"
 block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSArray", "NSDictionary", "NSValue", "NSNotification", "NSObject", "NSOperation", "NSEnumerator", "block2"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFNumber", "CFRunLoop", "CFString", "CFDictionary"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGWindow", "CGDirectDisplay"] }
-objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXUIElement", "AXError", "AXValue", "AXConstants", "AXAttributeConstants", "AXNotificationConstants", "libc"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSArray", "NSDictionary", "NSValue", "NSNotification", "NSObject", "NSOperation", "NSEnumerator", "NSGeometry", "NSDistributedNotificationCenter", "block2"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "block2", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSScreen", "NSEvent", "NSGraphics"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFNumber", "CFRunLoop", "CFString", "CFDictionary", "CFMachPort"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGWindow", "CGDirectDisplay", "CGEvent", "CGEventTypes", "CGRemoteOperation", "CGEventSource", "CGError"] }
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXUIElement", "AXError", "AXValue", "AXConstants", "AXAttributeConstants", "AXNotificationConstants", "AXActionConstants", "libc"] }
 
 [profile.release]
 lto = true

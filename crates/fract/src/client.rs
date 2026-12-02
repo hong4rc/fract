@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 
 use fract_core::classify::Class;
-use fract_core::ipc::{AppView, Request, WindowView, request_line};
+use fract_core::ipc::{AppView, MonitorView, Request, WindowView, WorkspaceView, request_line};
 use fract_core::model::AppState;
 use serde_json::Value;
 
@@ -20,7 +20,13 @@ pub fn run(args: &[String]) -> i32 {
         "list-windows" => Request::ListWindows,
         "tree" => Request::Tree,
         "subscribe" => Request::Subscribe,
+        "list-workspaces" | "list-monitors" => Request::Tree,
+        "quit" => Request::Quit,
         "audit" => return audit(),
+        "recover" => return crate::tools::recover(),
+        "doctor" => return crate::tools::doctor(),
+        "service" => return crate::tools::service(&args[1..]),
+        "import-aerospace" => return crate::tools::import(&args[1..]),
         "debug-window" => {
             let id = args.iter().skip(1).find(|a| !a.starts_with("--")).and_then(|a| a.parse().ok());
             let Some(window_id) = id else {
@@ -29,9 +35,13 @@ pub fn run(args: &[String]) -> i32 {
             };
             Request::DebugWindow { window_id }
         }
-        other => {
-            eprintln!("fract: unknown command {other:?}; see fract help");
-            return 2;
+        _ => {
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let Err(e) = fract_core::command::parse_words(&words) {
+                eprintln!("fract: {e}; see fract help");
+                return 2;
+            }
+            Request::Run { args: args.to_vec() }
         }
     };
     let mut conn = match Connection::open() {
@@ -49,17 +59,27 @@ pub fn run(args: &[String]) -> i32 {
     match request {
         Request::ListApps if !json => print_apps(&decode(data)),
         Request::ListWindows if !json => print_windows(&decode(data)),
+        Request::Run { .. } | Request::Quit => {}
+        Request::Tree if args[0] == "list-workspaces" => print_workspaces(&data, args, json),
+        Request::Tree if args[0] == "list-monitors" => print_monitors(&data, json),
         _ => println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default()),
     }
     0
 }
 
-struct Connection {
+pub struct Connection {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
 }
 
 impl Connection {
+    /// Connects without printing anything when the daemon is not running.
+    pub fn open_quiet() -> Result<Connection, ()> {
+        let stream = UnixStream::connect(paths::socket()).map_err(|_| ())?;
+        let reader = BufReader::new(stream.try_clone().map_err(|_| ())?);
+        Ok(Connection { writer: stream, reader })
+    }
+
     fn open() -> Result<Connection, i32> {
         let path = paths::socket();
         let stream = UnixStream::connect(&path).map_err(|e| {
@@ -84,7 +104,7 @@ impl Connection {
     }
 
     /// Sends a request and returns the `data` of a successful reply.
-    fn ask(&mut self, request: &Request) -> Result<Value, i32> {
+    pub fn ask(&mut self, request: &Request) -> Result<Value, i32> {
         self.send(request)?;
         let Some(line) = self.read_line() else {
             eprintln!("fract: the daemon closed the connection");
@@ -158,6 +178,10 @@ fn redact(value: Value, key: &str) -> Value {
 /// Reads a list from a reply; a daemon of a different version may send a
 /// shape this client does not know, which is reported, not hidden.
 fn decode<T: serde::de::DeserializeOwned>(data: Value) -> Vec<T> {
+    if data.is_null() {
+        // A field an older daemon does not send: nothing to show.
+        return Vec::new();
+    }
     serde_json::from_value(data).unwrap_or_else(|e| {
         eprintln!("fract: the reply has an unexpected shape ({e}); try --json");
         Vec::new()
@@ -169,6 +193,61 @@ fn cut(text: &str, width: usize) -> String {
         text.to_string()
     } else {
         text.chars().take(width - 1).collect::<String>() + "…"
+    }
+}
+
+/// `list-workspaces [--focused] [--json]`: names, one per line, as
+/// AeroSpace prints them; the focused one marked.
+fn print_workspaces(tree: &Value, args: &[String], json: bool) {
+    let all: Vec<WorkspaceView> = decode(tree["workspaces"].clone());
+    let focused_only = args.iter().any(|a| a == "--focused");
+    let shown: Vec<&WorkspaceView> = all.iter().filter(|w| !focused_only || w.focused).collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&shown).unwrap_or_default());
+        return;
+    }
+    if tree["enabled"] != true {
+        eprintln!("fract: tiling is off, so there are no workspaces (fract enable on)");
+    }
+    for w in shown {
+        let count = w.floating.len() + count_windows(&w.layout);
+        let mark = if w.focused {
+            "*"
+        } else if w.visible {
+            "+"
+        } else {
+            " "
+        };
+        println!("{mark} {:<12} {count} windows", w.name);
+    }
+}
+
+fn count_windows(node: &fract_core::layout::NodeView) -> usize {
+    match node {
+        fract_core::layout::NodeView::Window { .. } => 1,
+        fract_core::layout::NodeView::Container { children, .. } => children.iter().map(count_windows).sum(),
+    }
+}
+
+fn print_monitors(tree: &Value, json: bool) {
+    let monitors: Vec<MonitorView> = decode(tree["monitors"].clone());
+    if json {
+        println!("{}", serde_json::to_string_pretty(&monitors).unwrap_or_default());
+        return;
+    }
+    for (i, m) in monitors.iter().enumerate() {
+        let f = m.frame;
+        println!(
+            "{} {:<24} {}x{} at {},{}  workspace {}{}",
+            i + 1,
+            cut(&m.name, 24),
+            f.width,
+            f.height,
+            f.x,
+            f.y,
+            m.workspace,
+            if m.main { "  (main)" } else { "" }
+        );
     }
 }
 

@@ -1,0 +1,1485 @@
+//! Workspaces, monitors and the frames of every managed window.
+//!
+//! Every managed window (classified tile or float) belongs to one workspace.
+//! Each monitor shows one workspace; the windows of the others are parked just
+//! past a corner of their monitor, as AeroSpace does, because moving windows
+//! between native Spaces needs private APIs that break between macOS versions.
+//!
+//! Frames are written only when a window's target changes, or on a "repair"
+//! pass (mouse button released, screen changed, tiling switched on). A move or
+//! resize reported by an app never causes a write by itself, so an app that
+//! answers every write with a slightly different frame cannot start a loop
+//! (AeroSpace issue 2407). A window that keeps refusing its frame is retried
+//! at most `MAX_ATTEMPTS` times, then left as the app wants it.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::classify::Class;
+use crate::command::{Command, LayoutArg, MonitorTarget, MouseTarget, Volume, WorkspaceTarget};
+use crate::config::{Config, MonitorPattern};
+use crate::ipc::{Event, MonitorView, WorkspaceView};
+use crate::layout::{ContainerLayout, Direction, Layout, Orientation, SavedNode};
+use crate::model::{Model, Rect, Window, WindowId};
+use crate::reactor::Effect;
+
+const MAX_ATTEMPTS: u8 = 3;
+
+/// How long a focus change Fract asked for may take to show up in macOS's
+/// reports. Until then, reports of other windows are stale and ignored; after
+/// that, Fract believes macOS again.
+const PENDING_FOCUS_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long a new window of an app with title rules may wait for its title
+/// before the rules run anyway. Browsers name a new window "Untitled" first
+/// and set the real title some 100 to 300 ms later (AeroSpace cannot wait,
+/// which is why its users float every browser window and fix it in scripts).
+const TITLE_WAIT: Duration = Duration::from_millis(1500);
+
+/// The hidden workspace that holds scratchpad windows.
+pub const SCRATCHPAD: &str = "scratchpad";
+
+/// A screen as macOS reports it, in Accessibility coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Screen {
+    /// The display id (`CGDirectDisplayID`).
+    pub id: u32,
+    pub name: String,
+    pub frame: Rect,
+    /// Without the menu bar and the Dock.
+    pub visible: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Monitor {
+    pub screen: Screen,
+    pub main: bool,
+    /// The workspace it shows.
+    pub workspace: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Workspace {
+    pub layout: Layout,
+    pub floating: Vec<WindowId>,
+    /// Windows by most recent focus, most recent first.
+    pub mru: Vec<WindowId>,
+    /// The monitor it was last shown on, so it parks and returns there.
+    pub monitor: Option<u32>,
+}
+
+impl Workspace {
+    fn forget(&mut self, id: WindowId) {
+        self.layout.remove(id);
+        self.floating.retain(|w| *w != id);
+        self.mru.retain(|w| *w != id);
+    }
+
+    fn touch(&mut self, id: WindowId) {
+        self.mru.retain(|w| *w != id);
+        self.mru.insert(0, id);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.layout.is_empty() && self.floating.is_empty()
+    }
+
+    fn windows(&self) -> Vec<WindowId> {
+        let mut all = self.layout.windows();
+        all.extend(self.floating.iter().copied());
+        all
+    }
+
+    /// The most recently focused window, tiled ones first when asked.
+    fn recent(&self, tiled_only: bool) -> Option<WindowId> {
+        self.mru.iter().copied().find(|id| !tiled_only || self.layout.contains(*id)).or_else(|| {
+            let all = self.windows();
+            if tiled_only { self.layout.windows().first().copied() } else { all.first().copied() }
+        })
+    }
+}
+
+/// What the state file keeps, so a crash or `kill -9` loses no windows:
+/// workspace membership, layouts and the frames of parked floating windows,
+/// with windows named by process id and macOS window number.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Journal {
+    pub version: u32,
+    pub focused_workspace: String,
+    /// Monitor id to the workspace it shows.
+    pub monitors: BTreeMap<u32, String>,
+    pub workspaces: BTreeMap<String, JournalWorkspace>,
+    /// Frames to give back to floating windows when they are shown again.
+    pub saved_frames: Vec<SavedFrame>,
+    pub sticky: Vec<(i32, u32)>,
+    /// When the Mac started (seconds since 1970), filled in by the daemon:
+    /// process ids repeat after a restart, so a file from an earlier boot
+    /// must not be trusted.
+    #[serde(default)]
+    pub boot_time: Option<u64>,
+}
+
+impl Journal {
+    /// The windows this file says Fract had parked: those of workspaces no
+    /// monitor showed.
+    pub fn parked_windows(&self) -> HashSet<(i32, u32)> {
+        let shown: HashSet<&String> = self.monitors.values().collect();
+        let sticky: HashSet<&(i32, u32)> = self.sticky.iter().collect();
+        self.workspaces
+            .iter()
+            .filter(|(name, _)| !shown.contains(name))
+            .flat_map(|(_, w)| w.layout.windows().into_iter().chain(w.floating.iter().copied()))
+            .filter(|key| !sticky.contains(key))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct JournalWorkspace {
+    pub layout: SavedNode,
+    pub floating: Vec<(i32, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SavedFrame {
+    pub pid: i32,
+    pub native_id: u32,
+    pub frame: Rect,
+}
+
+struct FrameState {
+    target: Rect,
+    /// Writes since the window last matched its target.
+    attempts: u8,
+}
+
+pub struct Tiling {
+    pub enabled: bool,
+    pub config: Config,
+    /// Left to right; the main monitor is marked.
+    pub monitors: Vec<Monitor>,
+    pub workspaces: BTreeMap<String, Workspace>,
+    /// The workspace each managed window belongs to.
+    home: HashMap<WindowId, String>,
+    pub focused_workspace: String,
+    previous_workspace: Option<String>,
+    /// The active binding mode.
+    pub mode: String,
+    /// A focus change Fract asked for (`None`: "no window", after switching to
+    /// an empty workspace), and when.
+    pending_focus: Option<(Option<WindowId>, Instant)>,
+    frames: HashMap<WindowId, FrameState>,
+    /// Where floating windows were before they were parked.
+    saved: HashMap<WindowId, Rect>,
+    sticky: HashSet<WindowId>,
+    /// The scratchpad window currently shown, if any.
+    summoned: Option<WindowId>,
+    /// Tiling is being switched on: windows already on screen stay on the
+    /// workspace of the monitor they are on.
+    starting: bool,
+    /// A state file to restore from at the next start.
+    pub restore_from: Option<Journal>,
+    /// The time of the input being handled (set by the reactor).
+    pub now: Instant,
+    /// New windows waiting for their title, since when.
+    waiting_for_title: HashMap<WindowId, Instant>,
+    /// A wake-up already asked for, so the waiting windows are placed in time.
+    wake_at: Option<Instant>,
+    last_journal: Option<Option<Journal>>,
+    last_views: Option<Vec<WorkspaceView>>,
+}
+
+/// Workspace names in AeroSpace's order: numbers by value first, then the rest.
+pub fn name_order(a: &str, b: &str) -> Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+fn center(r: &Rect) -> (f64, f64) {
+    (r.x + r.width / 2.0, r.y + r.height / 2.0)
+}
+
+fn contains_point(r: &Rect, (x, y): (f64, f64)) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+fn intersects(a: &Rect, b: &Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// A rectangle of the given size centred in `area`, no bigger than it.
+fn centered(area: &Rect, width: f64, height: f64) -> Rect {
+    let (w, h) = (width.min(area.width), height.min(area.height));
+    Rect::new((area.x + (area.width - w) / 2.0).round(), (area.y + (area.height - h) / 2.0).round(), w, h)
+}
+
+impl Tiling {
+    pub fn new(config: Config) -> Tiling {
+        Tiling {
+            enabled: false,
+            config,
+            monitors: Vec::new(),
+            workspaces: BTreeMap::new(),
+            home: HashMap::new(),
+            focused_workspace: "1".into(),
+            previous_workspace: None,
+            mode: "main".into(),
+            pending_focus: None,
+            frames: HashMap::new(),
+            saved: HashMap::new(),
+            sticky: HashSet::new(),
+            summoned: None,
+            starting: false,
+            restore_from: None,
+            now: Instant::now(),
+            waiting_for_title: HashMap::new(),
+            wake_at: None,
+            last_journal: None,
+            last_views: None,
+        }
+    }
+
+    pub fn hotkeys(&self) -> Effect {
+        Effect::Hotkeys(self.enabled.then(|| Arc::new(self.config.bindings(&self.mode).clone())))
+    }
+
+    // ---- monitors -------------------------------------------------------
+
+    fn visible(&self, ws: &str) -> bool {
+        self.monitors.iter().any(|m| m.workspace == ws)
+    }
+
+    fn monitor_of_workspace(&self, ws: &str) -> Option<usize> {
+        self.monitors.iter().position(|m| m.workspace == ws)
+    }
+
+    pub fn focused_monitor(&self) -> Option<usize> {
+        self.monitor_of_workspace(&self.focused_workspace).or(if self.monitors.is_empty() { None } else { Some(0) })
+    }
+
+    /// The monitor a forced assignment puts this workspace on, if any.
+    fn assigned_monitor(&self, ws: &str) -> Option<usize> {
+        let patterns = self.config.workspace_monitors.get(ws)?;
+        patterns.iter().find_map(|p| match p {
+            MonitorPattern::Main => self.monitors.iter().position(|m| m.main),
+            MonitorPattern::Secondary => self.monitors.iter().position(|m| !m.main),
+            MonitorPattern::Index(n) => (*n <= self.monitors.len()).then(|| n - 1),
+            MonitorPattern::Name(r) => self.monitors.iter().position(|m| r.is_match(&m.screen.name)),
+        })
+    }
+
+    /// The smallest numbered workspace name that no monitor shows and that
+    /// is not forced onto another monitor.
+    fn free_workspace_name(&self, for_monitor: usize) -> String {
+        (1..)
+            .map(|n| n.to_string())
+            .find(|n| {
+                !self.visible(n)
+                    && self.assigned_monitor(n).is_none_or(|m| m == for_monitor)
+                    && self.workspaces.get(n).is_none_or(|w| w.is_empty() || w.monitor.is_none())
+            })
+            .expect("names never run out")
+    }
+
+    /// Takes in the screens: keeps each known monitor's workspace, gives new
+    /// monitors one, and leaves the workspaces of unplugged monitors hidden
+    /// (their windows park, and come back when the monitor does).
+    pub fn set_screens(&mut self, screens: Vec<Screen>) {
+        let old: HashMap<u32, String> = self.monitors.iter().map(|m| (m.screen.id, m.workspace.clone())).collect();
+        let mut monitors: Vec<Monitor> = screens
+            .into_iter()
+            .enumerate()
+            .map(|(i, screen)| Monitor { main: i == 0, workspace: String::new(), screen })
+            .collect();
+        monitors.sort_by(|a, b| {
+            a.screen.frame.x.total_cmp(&b.screen.frame.x).then(a.screen.frame.y.total_cmp(&b.screen.frame.y))
+        });
+        self.monitors = monitors;
+        for i in 0..self.monitors.len() {
+            let id = self.monitors[i].screen.id;
+            // The workspace it showed before, or one that last lived on it.
+            let ws = old.get(&id).cloned().or_else(|| {
+                let mut names: Vec<&String> = self
+                    .workspaces
+                    .iter()
+                    .filter(|(n, w)| w.monitor == Some(id) && !self.visible(n))
+                    .map(|(n, _)| n)
+                    .collect();
+                names.sort_by(|a, b| name_order(a, b));
+                names.first().map(|n| n.to_string())
+            });
+            let ws = match ws {
+                Some(ws) if !self.visible(&ws) => ws,
+                _ => self.free_workspace_name(i),
+            };
+            self.monitors[i].workspace = ws.clone();
+            self.workspace_mut(&ws).monitor = Some(id);
+        }
+        if !self.monitors.is_empty() && !self.visible(&self.focused_workspace) {
+            self.focused_workspace = self.monitors[0].workspace.clone();
+        }
+    }
+
+    fn workspace_mut(&mut self, name: &str) -> &mut Workspace {
+        if !self.workspaces.contains_key(name) {
+            let area = self
+                .assigned_monitor(name)
+                .or(self.focused_monitor())
+                .and_then(|i| self.monitors.get(i))
+                .map(|m| m.screen.visible);
+            let orientation = self.config.default_root_orientation.unwrap_or(match area {
+                Some(a) if a.height > a.width => Orientation::Vertical,
+                _ => Orientation::Horizontal,
+            });
+            self.workspaces.insert(
+                name.to_string(),
+                Workspace { layout: Layout::new(orientation, self.config.default_root_layout), ..Default::default() },
+            );
+        }
+        self.workspaces.get_mut(name).expect("just inserted")
+    }
+
+    /// Drops workspaces that are empty and not shown.
+    fn collect_garbage(&mut self) {
+        let keep: HashSet<String> = self.monitors.iter().map(|m| m.workspace.clone()).collect();
+        let focused = self.focused_workspace.clone();
+        self.workspaces.retain(|name, w| !w.is_empty() || keep.contains(name) || *name == focused);
+    }
+
+    // ---- starting and stopping -------------------------------------------
+
+    pub fn start(&mut self, model: &mut Model, fx: &mut Vec<Effect>) {
+        self.enabled = true;
+        self.workspaces.clear();
+        self.home.clear();
+        self.frames.clear();
+        self.saved.clear();
+        self.sticky.clear();
+        self.summoned = None;
+        self.pending_focus = None;
+        self.last_views = None;
+        self.mode = "main".into();
+        let screens: Vec<Screen> = self.monitors.drain(..).map(|m| m.screen).collect();
+        // Monitors keep no workspace from a previous session...
+        self.set_screens(screens);
+        // ...unless the state file says otherwise.
+        if let Some(journal) = self.restore_from.take() {
+            self.restore(model, &journal);
+        }
+        self.starting = true;
+        self.sync(model);
+        self.starting = false;
+        if let Some(id) = model.focused_window().filter(|id| self.home.contains_key(id)) {
+            let ws = self.home[&id].clone();
+            // A restored layout can put the focused window on a hidden
+            // workspace; show it rather than park the window in use.
+            self.show(&ws, fx);
+            self.focused_workspace = ws.clone();
+            self.workspace_mut(&ws).touch(id);
+        }
+        self.apply(model, true, fx);
+        fx.push(self.hotkeys());
+    }
+
+    fn restore(&mut self, model: &mut Model, journal: &Journal) {
+        let by_native = model.by_native.clone();
+        let resolve = |pid: i32, native: u32| by_native.get(&(pid, native)).copied();
+        for (name, saved) in &journal.workspaces {
+            let mut layout = Layout::restore(&saved.layout, resolve);
+            let mut floating: Vec<WindowId> = saved.floating.iter().filter_map(|(p, n)| resolve(*p, *n)).collect();
+            // A window can live in one workspace only.
+            for id in layout.windows() {
+                if self.home.contains_key(&id) {
+                    layout.remove(id);
+                }
+            }
+            floating.retain(|id| !self.home.contains_key(id) && !layout.contains(*id));
+            for id in layout.windows().into_iter().chain(floating.iter().copied()) {
+                self.home.insert(id, name.clone());
+                if let Some(window) = model.windows.get_mut(&id) {
+                    // Keep the side it was on, whatever a rescan says now.
+                    window.forced = Some(if floating.contains(&id) { Class::Float } else { Class::Tile });
+                }
+            }
+            let ws = self.workspace_mut(name);
+            ws.layout = layout;
+            ws.floating = floating;
+        }
+        for saved in &journal.saved_frames {
+            if let Some(id) = resolve(saved.pid, saved.native_id) {
+                self.saved.insert(id, saved.frame);
+            }
+        }
+        for (pid, native) in &journal.sticky {
+            if let Some(id) = resolve(*pid, *native) {
+                self.sticky.insert(id);
+            }
+        }
+        for m in 0..self.monitors.len() {
+            if let Some(ws) = journal.monitors.get(&self.monitors[m].screen.id)
+                && !self.visible(ws)
+            {
+                let id = self.monitors[m].screen.id;
+                self.monitors[m].workspace = ws.clone();
+                self.workspace_mut(ws).monitor = Some(id);
+            }
+        }
+        if self.visible(&journal.focused_workspace) {
+            self.focused_workspace = journal.focused_workspace.clone();
+        }
+    }
+
+    /// Brings every parked window back onto a monitor, then forgets all
+    /// workspaces. Used when tiling is switched off and when the daemon quits.
+    pub fn stop(&mut self, model: &Model, fx: &mut Vec<Effect>) {
+        let mut writes: BTreeMap<i32, Vec<(u32, Rect)>> = BTreeMap::new();
+        let main = self.monitors.iter().find(|m| m.main).or(self.monitors.first()).map(|m| m.screen.visible);
+        // Decided by where each window really is, not by workspace: a window
+        // whose app was hidden while its workspace was shown again is still
+        // in the corner. Hidden apps' windows are written too; Accessibility
+        // moves them while hidden.
+        for (id, ws) in &self.home {
+            let Some(w) = model.windows.get(id) else { continue };
+            let Some(f) = w.info.frame else { continue };
+            if w.info.minimized || w.info.fullscreen || self.on_screen(&f) {
+                continue;
+            }
+            let Some(area) = self
+                .workspaces
+                .get(ws)
+                .and_then(|w| w.monitor)
+                .and_then(|mid| self.monitors.iter().find(|m| m.screen.id == mid).map(|m| m.screen.visible))
+                .or(main)
+            else {
+                continue;
+            };
+            let frame = self
+                .saved
+                .get(id)
+                .copied()
+                .filter(|s| self.on_screen(s))
+                .unwrap_or_else(|| centered(&area, f.width, f.height));
+            writes.entry(w.pid).or_default().push((w.info.native_id, frame));
+        }
+        // With no monitor known (displays asleep) nothing can be placed; the
+        // state file stays so the next start can bring the windows back.
+        let keep_state = self.monitors.is_empty() && !self.home.is_empty();
+        if keep_state {
+            fx.push(Effect::SaveState(Some(self.journal(model))));
+        }
+        for (pid, frames) in writes {
+            fx.push(Effect::SetFrames { pid, frames });
+        }
+        self.enabled = false;
+        self.workspaces.clear();
+        self.home.clear();
+        self.frames.clear();
+        self.saved.clear();
+        self.sticky.clear();
+        self.summoned = None;
+        self.mode = "main".into();
+        self.last_views = None;
+        self.last_journal = Some(None);
+        if !keep_state {
+            // The daemon deletes the file only once the apps confirm the moves.
+            fx.push(Effect::SaveState(None));
+        }
+        fx.push(self.hotkeys());
+    }
+
+    /// Whether the middle of `r` lies on a monitor.
+    fn on_screen(&self, r: &Rect) -> bool {
+        self.monitors.iter().any(|m| contains_point(&m.screen.frame, center(r)))
+    }
+
+    // ---- keeping up with the model -----------------------------------------
+
+    /// Whether Fract may move the window now: not minimized, not in native
+    /// fullscreen (its own Space), its app not hidden.
+    fn movable(model: &Model, w: &Window) -> bool {
+        !w.info.minimized && !w.info.fullscreen && model.apps.get(&w.pid).is_some_and(|a| !a.hidden)
+    }
+
+    fn tiles(model: &Model, w: &Window) -> bool {
+        w.effective_class() == Class::Tile && Tiling::movable(model, w)
+    }
+
+    /// The workspace a newly seen window starts on: a rule's, or the one
+    /// shown on the monitor it appeared on (at start), or the focused one.
+    fn place_new(&mut self, model: &mut Model, id: WindowId, at_start: bool) -> String {
+        let w = &model.windows[&id];
+        let app = model.apps.get(&w.pid);
+        let (bundle, name) =
+            (app.and_then(|a| a.info.bundle_id.clone()), app.map(|a| a.info.name.clone()).unwrap_or_default());
+        let title = w.info.title.clone();
+        let frame = w.info.frame;
+        let mut target = None;
+        let mut forced = None;
+        let pid = w.pid;
+        let has_other = self.home.keys().any(|other| model.windows.get(other).is_some_and(|o| o.pid == pid));
+        for rule in &self.config.rules {
+            if !rule.matches(bundle.as_deref(), &name, &title, has_other) {
+                continue;
+            }
+            for c in &rule.run {
+                match c {
+                    Command::Layout(args) if args.contains(&LayoutArg::Floating) => forced = Some(Class::Float),
+                    Command::Layout(_) => forced = Some(Class::Tile),
+                    Command::MoveNodeToWorkspace { target: WorkspaceTarget::Name(n), .. } => target = Some(n.clone()),
+                    _ => {}
+                }
+            }
+            if !rule.check_further {
+                break;
+            }
+        }
+        if let Some(class) = forced
+            && let Some(window) = model.windows.get_mut(&id)
+        {
+            window.forced = Some(class);
+        }
+        target.unwrap_or_else(|| {
+            let on_monitor =
+                frame.and_then(|f| self.monitors.iter().find(|m| contains_point(&m.screen.frame, center(&f))));
+            match on_monitor {
+                Some(m) if at_start => m.workspace.clone(),
+                _ => self.focused_workspace.clone(),
+            }
+        })
+    }
+
+    /// Brings workspaces in line with the model: new windows get a workspace,
+    /// gone ones are forgotten, windows move between the tree and the
+    /// floating list as their class or state changes. Returns true when
+    /// anything changed.
+    pub fn sync(&mut self, model: &mut Model) -> bool {
+        let mut changed = false;
+        let managed: Vec<WindowId> =
+            model.windows.values().filter(|w| w.effective_class() != Class::Ignore).map(|w| w.id).collect();
+        let managed_set: HashSet<WindowId> = managed.iter().copied().collect();
+        let gone: Vec<WindowId> = self.home.keys().filter(|id| !managed_set.contains(id)).copied().collect();
+        for id in gone {
+            let ws = self.home.remove(&id).expect("listed");
+            if let Some(w) = self.workspaces.get_mut(&ws) {
+                w.forget(id);
+            }
+            self.saved.remove(&id);
+            self.sticky.remove(&id);
+            self.frames.remove(&id);
+            if self.summoned == Some(id) {
+                self.summoned = None;
+            }
+            changed = true;
+        }
+        let at_start = self.starting;
+        self.waiting_for_title.retain(|id, _| managed_set.contains(id));
+        let mut unplaced: Vec<WindowId> = managed.iter().filter(|id| !self.home.contains_key(id)).copied().collect();
+        // Rules see windows in the order apps created them (window numbers
+        // grow), so "the app's first window" means its oldest one.
+        unplaced.sort_by_key(|id| (model.windows[id].pid, model.windows[id].info.native_id));
+        let mut new = Vec::new();
+        for id in unplaced {
+            if at_start || !self.wait_for_title(model, id) {
+                new.push(id);
+            }
+        }
+        for id in new {
+            self.waiting_for_title.remove(&id);
+            let ws = self.place_new(model, id, at_start);
+            self.home.insert(id, ws.clone());
+            self.workspace_mut(&ws);
+            changed = true;
+        }
+        let homes: Vec<(WindowId, String)> = self.home.iter().map(|(id, ws)| (*id, ws.clone())).collect();
+        let mut by_ws: BTreeMap<String, Vec<WindowId>> = BTreeMap::new();
+        for (id, ws) in homes {
+            by_ws.entry(ws).or_default().push(id);
+        }
+        for (ws_name, mut ids) in by_ws {
+            ids.sort_by(|a, b| {
+                let (fa, fb) =
+                    (model.windows[a].info.frame.unwrap_or_default(), model.windows[b].info.frame.unwrap_or_default());
+                fa.x.total_cmp(&fb.x).then(fa.y.total_cmp(&fb.y)).then(a.cmp(b))
+            });
+            let ws = self.workspace_mut(&ws_name);
+            let mut near = ws.recent(true);
+            for id in ids {
+                let w = &model.windows[&id];
+                let tiles = Tiling::tiles(model, w);
+                let floats = w.effective_class() == Class::Float;
+                if tiles && !ws.layout.contains(id) {
+                    ws.floating.retain(|f| *f != id);
+                    ws.layout.insert(id, near);
+                    near = Some(id);
+                    changed = true;
+                } else if !tiles && ws.layout.contains(id) {
+                    ws.layout.remove(id);
+                    changed = true;
+                }
+                if floats && !ws.floating.contains(&id) {
+                    ws.floating.push(id);
+                    changed = true;
+                } else if !floats && ws.floating.contains(&id) {
+                    ws.floating.retain(|f| *f != id);
+                    changed = true;
+                }
+            }
+        }
+        // A window that shows its target again may be retried later.
+        for (id, state) in &mut self.frames {
+            if model.windows.get(id).and_then(|w| w.info.frame).is_some_and(|f| f.approx_eq(&state.target)) {
+                state.attempts = 0;
+            }
+        }
+        if changed {
+            self.collect_garbage();
+        }
+        changed
+    }
+
+    /// Whether a new window should wait for its title: its app has a rule
+    /// that looks at titles, it has no real title yet, and it has not waited
+    /// `TITLE_WAIT` already.
+    fn wait_for_title(&mut self, model: &Model, id: WindowId) -> bool {
+        let w = &model.windows[&id];
+        let title = w.info.title.as_str();
+        let untitled = title.is_empty() || title.starts_with("Untitled") || title == "about:blank";
+        let bundle = model.apps.get(&w.pid).and_then(|a| a.info.bundle_id.as_deref());
+        let title_rules = self
+            .config
+            .rules
+            .iter()
+            .any(|r| r.title.is_some() && r.app_id.as_deref().is_some_and(|a| Some(a) == bundle));
+        if !untitled || !title_rules {
+            return false;
+        }
+        let since = *self.waiting_for_title.entry(id).or_insert(self.now);
+        self.now.duration_since(since) < TITLE_WAIT
+    }
+
+    /// When a waiting window must be placed even if nothing else happens,
+    /// and no wake-up for that time was asked for yet.
+    pub fn wake_needed(&mut self) -> Option<Duration> {
+        let deadline = self.waiting_for_title.values().min().map(|since| *since + TITLE_WAIT)?;
+        if self.wake_at.is_some_and(|w| w <= deadline && w > self.now) {
+            return None;
+        }
+        self.wake_at = Some(deadline);
+        Some(deadline.saturating_duration_since(self.now) + Duration::from_millis(10))
+    }
+
+    // ---- focus -------------------------------------------------------------
+
+    /// Gives up on a focus change that macOS never confirmed, and takes in
+    /// whatever macOS reports now (a Command-Tab during the wait was not
+    /// lost, only deferred). Returns true when a workspace was shown.
+    pub fn expire_focus(&mut self, model: &Model, now: Instant, fx: &mut Vec<Effect>) -> bool {
+        if self.pending_focus.is_none_or(|(_, at)| now.duration_since(at) <= PENDING_FOCUS_TIMEOUT) {
+            return false;
+        }
+        self.pending_focus = None;
+        match model.focused_window() {
+            Some(id) => self.adopt_focus(model, id, fx),
+            None => false,
+        }
+    }
+
+    /// Takes in a focus change reported by macOS. Focusing a window on a
+    /// hidden workspace (Command-Tab, a Dock click) shows that workspace.
+    pub fn follow_focus(&mut self, model: &Model, before: Option<WindowId>, fx: &mut Vec<Effect>) -> bool {
+        let reported = model.focused_window();
+        let Some(id) = reported.filter(|_| reported != before) else { return false };
+        if let Some((wanted, _)) = self.pending_focus {
+            if Some(id) != wanted {
+                return false; // a stale report from before the change Fract asked for
+            }
+            self.pending_focus = None;
+        }
+        self.adopt_focus(model, id, fx)
+    }
+
+    /// Makes a window macOS focused the current one: shows its workspace if
+    /// it is hidden; a scratchpad window is summoned instead.
+    fn adopt_focus(&mut self, model: &Model, id: WindowId, fx: &mut Vec<Effect>) -> bool {
+        let Some(ws) = self.home.get(&id).cloned() else { return false };
+        if ws == SCRATCHPAD {
+            let here = self.focused_workspace.clone();
+            self.move_to_workspace(id, &here);
+            if let (Some(w), Some(m)) = (model.windows.get(&id), self.focused_monitor()) {
+                let size = w.info.frame.unwrap_or(Rect::new(0.0, 0.0, 800.0, 600.0));
+                self.saved.insert(id, centered(&self.monitors[m].screen.visible, size.width, size.height));
+            }
+            self.summoned = Some(id);
+            self.workspace_mut(&here).touch(id);
+            return true;
+        }
+        let mut changed = false;
+        if !self.visible(&ws) && !self.sticky.contains(&id) {
+            self.show(&ws, fx);
+            changed = true;
+        }
+        if self.focused_workspace != ws && !self.sticky.contains(&id) {
+            self.set_focused_workspace(&ws, fx);
+        }
+        self.workspace_mut(&ws).touch(id);
+        changed
+    }
+
+    fn set_focused_workspace(&mut self, ws: &str, fx: &mut Vec<Effect>) {
+        if self.focused_workspace == ws {
+            return;
+        }
+        let old_monitor = self.focused_monitor();
+        self.previous_workspace = Some(std::mem::replace(&mut self.focused_workspace, ws.to_string()));
+        fx.push(Effect::Publish(Event::WorkspaceChanged {
+            workspace: ws.to_string(),
+            previous: self.previous_workspace.clone(),
+        }));
+        if old_monitor != self.focused_monitor() {
+            for c in self.config.on_focused_monitor_changed.clone() {
+                if let Command::MoveMouse(target) = c {
+                    self.move_mouse(target, None, fx);
+                }
+            }
+        }
+    }
+
+    /// The window commands act on: the focused window if it is managed and
+    /// shown, otherwise the focused workspace's most recent window.
+    pub fn current(&self, model: &Model) -> Option<WindowId> {
+        if let Some((wanted, _)) = self.pending_focus {
+            return wanted;
+        }
+        let mac = model.focused_window();
+        if let Some(m) = mac
+            && self.home.get(&m).is_some_and(|ws| self.visible(ws))
+        {
+            return Some(m);
+        }
+        self.workspaces.get(&self.focused_workspace).and_then(|w| w.recent(false))
+    }
+
+    /// macOS has focus on a window Fract does not manage (a popup, or a new
+    /// window still waiting for its title), so "the current window" would be
+    /// a guess.
+    fn focus_is_unmanaged(&self, model: &Model) -> bool {
+        self.pending_focus.is_none() && model.focused_window().is_some_and(|m| !self.home.contains_key(&m))
+    }
+
+    fn focus(&mut self, model: &Model, id: Option<WindowId>, now: Instant, fx: &mut Vec<Effect>) {
+        if let Some(id) = id
+            && let Some(w) = model.windows.get(&id)
+        {
+            fx.push(Effect::Focus { pid: w.pid, native_id: w.info.native_id });
+            if let Some(ws) = self.home.get(&id).cloned() {
+                self.workspace_mut(&ws).touch(id);
+            }
+        }
+        self.pending_focus = Some((id, now));
+    }
+
+    // ---- frames ------------------------------------------------------------
+
+    /// Where a window of a hidden workspace waits: just past the bottom-right
+    /// corner of its monitor, or the bottom-left one when another monitor
+    /// lies there, so a parked window never shows on a neighbour.
+    fn park_frame(&self, monitor: &Monitor, size: Rect) -> Rect {
+        let v = monitor.screen.visible;
+        let right = Rect::new(v.right() - 1.0, v.bottom() - 1.0, size.width, size.height);
+        let left = Rect::new(v.x - size.width + 1.0, v.bottom() - 1.0, size.width, size.height);
+        let clashes =
+            |r: &Rect| self.monitors.iter().any(|m| m.screen.id != monitor.screen.id && intersects(r, &m.screen.frame));
+        if clashes(&right) && !clashes(&left) { left } else { right }
+    }
+
+    /// Works out every managed window's frame, writes those that need it
+    /// (the shown workspaces first, then the parked windows, so the new
+    /// windows appear before the old ones leave) and publishes changes.
+    pub fn apply(&mut self, model: &Model, repair: bool, fx: &mut Vec<Effect>) {
+        self.publish(model, fx);
+        if self.monitors.is_empty() {
+            return;
+        }
+        let mut shown: Vec<(WindowId, Rect)> = Vec::new();
+        let mut parked: Vec<(WindowId, Rect)> = Vec::new();
+        // Floating windows coming back on screen: written once, never
+        // retried, so a window the user then drags does not snap back.
+        let mut restores: Vec<(WindowId, Rect)> = Vec::new();
+        let focused_monitor = self.focused_monitor().unwrap_or(0);
+        for m in &self.monitors {
+            let Some(ws) = self.workspaces.get(&m.workspace) else { continue };
+            shown.extend(ws.layout.frames(m.screen.visible, self.config.gaps));
+            for id in &ws.floating {
+                let Some(w) = model.windows.get(id) else { continue };
+                if !Tiling::movable(model, w) {
+                    continue;
+                }
+                let Some(f) = w.info.frame else { continue };
+                if self.on_screen(&f) {
+                    continue; // where the user put it
+                }
+                // Back from a hidden workspace: where it was (if that is on a
+                // monitor now), otherwise the middle of this monitor.
+                let frame = self
+                    .saved
+                    .get(id)
+                    .copied()
+                    .filter(|s| self.on_screen(s))
+                    .unwrap_or_else(|| centered(&m.screen.visible, f.width, f.height));
+                restores.push((*id, frame));
+            }
+        }
+        for (name, ws) in &self.workspaces {
+            if self.visible(name) {
+                continue;
+            }
+            let monitor = ws
+                .monitor
+                .and_then(|id| self.monitors.iter().find(|m| m.screen.id == id))
+                .unwrap_or(&self.monitors[focused_monitor]);
+            for id in ws.windows() {
+                if self.sticky.contains(&id) {
+                    continue;
+                }
+                let Some(w) = model.windows.get(&id) else { continue };
+                if !Tiling::movable(model, w) {
+                    continue;
+                }
+                let size = w.info.frame.unwrap_or(Rect::new(0.0, 0.0, 800.0, 600.0));
+                parked.push((id, self.park_frame(monitor, size)));
+            }
+        }
+        // Remember where floating windows were before they leave the screen.
+        for (id, _) in &parked {
+            let ws = &self.home[id];
+            let floating = self.workspaces.get(ws).is_some_and(|w| w.floating.contains(id));
+            if floating
+                && !self.saved.contains_key(id)
+                && let Some(f) = model.windows.get(id).and_then(|w| w.info.frame)
+                && self.monitors.iter().any(|m| contains_point(&m.screen.frame, center(&f)))
+            {
+                self.saved.insert(*id, f);
+            }
+        }
+        let mut restore_writes: BTreeMap<i32, Vec<(u32, Rect)>> = BTreeMap::new();
+        for (id, frame) in restores {
+            self.saved.remove(&id);
+            self.frames.remove(&id);
+            if let Some(w) = model.windows.get(&id) {
+                restore_writes.entry(w.pid).or_default().push((w.info.native_id, frame));
+            }
+        }
+        for (pid, frames) in restore_writes {
+            fx.push(Effect::SetFrames { pid, frames });
+        }
+        let all_targets: HashSet<WindowId> = shown.iter().chain(&parked).map(|(id, _)| *id).collect();
+        for batch in [shown, parked] {
+            let mut writes: BTreeMap<i32, Vec<(u32, Rect)>> = BTreeMap::new();
+            for (id, target) in batch {
+                let Some(w) = model.windows.get(&id) else { continue };
+                let state = self.frames.entry(id).or_insert(FrameState { target, attempts: 0 });
+                if !state.target.approx_eq(&target) {
+                    *state = FrameState { target, attempts: 0 };
+                }
+                // Written once per new target; after that only a repair pass
+                // retries, a bounded number of times.
+                let off = w.info.frame.is_none_or(|f| !f.approx_eq(&target));
+                if off && (state.attempts == 0 || (repair && state.attempts < MAX_ATTEMPTS)) {
+                    state.attempts = state.attempts.saturating_add(1);
+                    writes.entry(w.pid).or_default().push((w.info.native_id, target));
+                }
+            }
+            for (pid, frames) in writes {
+                fx.push(Effect::SetFrames { pid, frames });
+            }
+        }
+        // Floating windows have no target once they are where they belong.
+        self.frames.retain(|id, _| all_targets.contains(id));
+        self.save_journal(model, fx);
+    }
+
+    fn publish(&mut self, model: &Model, fx: &mut Vec<Effect>) {
+        let views = self.workspace_views(model);
+        if self.last_views.as_ref() != Some(&views) {
+            if let Some(ws) = views.iter().find(|v| v.name == self.focused_workspace) {
+                fx.push(Effect::Publish(Event::LayoutChanged { layout: ws.layout.clone() }));
+            }
+            self.last_views = Some(views);
+        }
+    }
+
+    pub fn journal(&self, model: &Model) -> Journal {
+        let key = |id: WindowId| model.windows.get(&id).map(|w| (w.pid, w.info.native_id));
+        Journal {
+            version: 1,
+            focused_workspace: self.focused_workspace.clone(),
+            monitors: self.monitors.iter().map(|m| (m.screen.id, m.workspace.clone())).collect(),
+            workspaces: self
+                .workspaces
+                .iter()
+                .filter(|(_, w)| !w.is_empty())
+                .map(|(name, w)| {
+                    let floating = w.floating.iter().filter_map(|id| key(*id)).collect();
+                    (name.clone(), JournalWorkspace { layout: w.layout.save(key), floating })
+                })
+                .collect(),
+            saved_frames: self
+                .saved
+                .iter()
+                .filter_map(|(id, frame)| key(*id).map(|(pid, native_id)| SavedFrame { pid, native_id, frame: *frame }))
+                .collect(),
+            sticky: self.sticky.iter().filter_map(|id| key(*id)).collect(),
+            boot_time: None,
+        }
+    }
+
+    fn save_journal(&mut self, model: &Model, fx: &mut Vec<Effect>) {
+        let journal = self.journal(model);
+        if self.last_journal.as_ref() != Some(&Some(journal.clone())) {
+            self.last_journal = Some(Some(journal.clone()));
+            fx.push(Effect::SaveState(Some(journal)));
+        }
+    }
+
+    // ---- views -------------------------------------------------------------
+
+    pub fn workspace_views(&self, model: &Model) -> Vec<WorkspaceView> {
+        let mut names: Vec<&String> = self.workspaces.keys().collect();
+        names.sort_by(|a, b| name_order(a, b));
+        names
+            .into_iter()
+            .map(|name| {
+                let ws = &self.workspaces[name];
+                WorkspaceView {
+                    name: name.clone(),
+                    visible: self.visible(name),
+                    focused: *name == self.focused_workspace,
+                    monitor: ws.monitor,
+                    layout: ws.layout.view(),
+                    floating: ws.floating.iter().copied().filter(|id| model.windows.contains_key(id)).collect(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn monitor_views(&self) -> Vec<MonitorView> {
+        self.monitors
+            .iter()
+            .map(|m| MonitorView {
+                id: m.screen.id,
+                name: m.screen.name.clone(),
+                main: m.main,
+                frame: m.screen.frame,
+                visible: m.screen.visible,
+                workspace: m.workspace.clone(),
+            })
+            .collect()
+    }
+
+    pub fn workspace_of(&self, id: WindowId) -> Option<&str> {
+        self.home.get(&id).map(String::as_str)
+    }
+
+    // ---- workspaces and monitors -------------------------------------------
+
+    /// Shows a workspace on its monitor (its forced one, the one it last
+    /// lived on if free... or the focused one), replacing what that monitor
+    /// showed. Does not move focus.
+    fn show(&mut self, ws: &str, fx: &mut Vec<Effect>) {
+        if self.visible(ws) || self.monitors.is_empty() {
+            return;
+        }
+        let monitor = self.assigned_monitor(ws).or(self.focused_monitor()).unwrap_or(0);
+        let id = self.monitors[monitor].screen.id;
+        let old = std::mem::replace(&mut self.monitors[monitor].workspace, ws.to_string());
+        self.workspace_mut(ws).monitor = Some(id);
+        fx.push(Effect::Log(format!(
+            "monitor {} shows workspace {ws} instead of {old}",
+            self.monitors[monitor].screen.name
+        )));
+    }
+
+    fn switch_to(&mut self, model: &Model, ws: &str, now: Instant, fx: &mut Vec<Effect>) {
+        if ws == SCRATCHPAD {
+            return;
+        }
+        self.show(ws, fx);
+        self.set_focused_workspace(ws, fx);
+        let target = self.workspace_mut(ws).recent(false);
+        self.focus(model, target, now, fx);
+    }
+
+    fn resolve_workspace(&self, target: &WorkspaceTarget) -> Result<String, String> {
+        let (forward, wrap) = match target {
+            WorkspaceTarget::Name(n) if n == SCRATCHPAD => return Ok(n.clone()),
+            WorkspaceTarget::Name(n) if n.is_empty() || n.starts_with('-') => {
+                return Err(format!("{n:?} is not a workspace name"));
+            }
+            WorkspaceTarget::Name(n) => return Ok(n.clone()),
+            WorkspaceTarget::Next { wrap } => (true, *wrap),
+            WorkspaceTarget::Prev { wrap } => (false, *wrap),
+        };
+        let mut names: Vec<&String> = self.workspaces.keys().filter(|n| *n != SCRATCHPAD).collect();
+        names.sort_by(|a, b| name_order(a, b));
+        let i = names.iter().position(|n| **n == self.focused_workspace).unwrap_or(0);
+        let j = if forward {
+            if i + 1 < names.len() {
+                i + 1
+            } else if wrap {
+                0
+            } else {
+                return Err("no next workspace".into());
+            }
+        } else if i > 0 {
+            i - 1
+        } else if wrap {
+            names.len() - 1
+        } else {
+            return Err("no previous workspace".into());
+        };
+        Ok(names[j].clone())
+    }
+
+    fn resolve_monitor(&self, target: &MonitorTarget) -> Result<usize, String> {
+        let n = self.monitors.len();
+        let from = self.focused_monitor().ok_or("no monitor is known yet")?;
+        let found = match target {
+            MonitorTarget::Index(i) => (*i <= n).then(|| i - 1),
+            MonitorTarget::Next { wrap } => {
+                if from + 1 < n {
+                    Some(from + 1)
+                } else if *wrap {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            MonitorTarget::Prev { wrap } => {
+                if from > 0 {
+                    Some(from - 1)
+                } else if *wrap {
+                    Some(n - 1)
+                } else {
+                    None
+                }
+            }
+            MonitorTarget::Direction(dir) => {
+                let (cx, cy) = center(&self.monitors[from].screen.frame);
+                self.monitors
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != from)
+                    .filter(|(_, m)| {
+                        let (x, y) = center(&m.screen.frame);
+                        match dir {
+                            Direction::Left => x < cx,
+                            Direction::Right => x > cx,
+                            Direction::Up => y < cy,
+                            Direction::Down => y > cy,
+                        }
+                    })
+                    .min_by(|(_, a), (_, b)| {
+                        let d = |m: &Monitor| {
+                            let (x, y) = center(&m.screen.frame);
+                            (x - cx).abs() + (y - cy).abs()
+                        };
+                        d(a).total_cmp(&d(b))
+                    })
+                    .map(|(i, _)| i)
+            }
+        };
+        found.ok_or_else(|| "no monitor there".to_string())
+    }
+
+    /// Moves a window to another workspace, next to its most recent tiled
+    /// window (or into its floating list).
+    fn move_to_workspace(&mut self, id: WindowId, ws: &str) {
+        let Some(from) = self.home.get(&id).cloned() else { return };
+        if from == ws {
+            return;
+        }
+        let tiled = self.workspaces.get(&from).is_some_and(|w| w.layout.contains(id));
+        if let Some(w) = self.workspaces.get_mut(&from) {
+            w.forget(id);
+        }
+        self.home.insert(id, ws.to_string());
+        let target = self.workspace_mut(ws);
+        if tiled {
+            let near = target.recent(true);
+            target.layout.insert(id, near);
+        } else {
+            target.floating.push(id);
+        }
+        target.mru.push(id);
+    }
+
+    fn move_mouse(&self, target: MouseTarget, window: Option<Rect>, fx: &mut Vec<Effect>) {
+        let area = match target {
+            MouseTarget::MonitorLazyCenter => self.focused_monitor().map(|i| self.monitors[i].screen.visible),
+            MouseTarget::WindowLazyCenter => window,
+        };
+        if let Some(area) = area {
+            let (x, y) = center(&area);
+            fx.push(Effect::MoveMouse { x, y, unless_inside: area });
+        }
+    }
+
+    // ---- commands ----------------------------------------------------------
+
+    /// Runs a command. `Enable` and `ReloadConfig` are handled by the caller.
+    pub fn run(
+        &mut self,
+        model: &mut Model,
+        command: &Command,
+        fx: &mut Vec<Effect>,
+        now: Instant,
+    ) -> Result<(), String> {
+        if !self.enabled {
+            return Err("Fract is not managing windows; turn it on with: fract enable on".into());
+        }
+        self.expire_focus(model, now, fx);
+        // Commands that need no window.
+        match command {
+            Command::Workspace(target) => {
+                let ws = self.resolve_workspace(target)?;
+                if ws == self.focused_workspace {
+                    return Ok(());
+                }
+                self.switch_to(model, &ws, now, fx);
+                self.apply(model, false, fx);
+                return Ok(());
+            }
+            Command::WorkspaceBackAndForth => {
+                let ws = self.previous_workspace.clone().ok_or("no previous workspace yet")?;
+                self.switch_to(model, &ws, now, fx);
+                self.apply(model, false, fx);
+                return Ok(());
+            }
+            Command::FocusMonitor(target) => {
+                let m = self.resolve_monitor(target)?;
+                let ws = self.monitors[m].workspace.clone();
+                self.switch_to(model, &ws, now, fx);
+                return Ok(());
+            }
+            Command::MoveWorkspaceToMonitor(target) => {
+                let to = self.resolve_monitor(target)?;
+                let from = self.focused_monitor().ok_or("no monitor is known yet")?;
+                if to == from {
+                    return Ok(());
+                }
+                // The two monitors swap workspaces.
+                let (a, b) = (self.monitors[from].workspace.clone(), self.monitors[to].workspace.clone());
+                self.monitors[from].workspace = b.clone();
+                self.monitors[to].workspace = a.clone();
+                let (fid, tid) = (self.monitors[from].screen.id, self.monitors[to].screen.id);
+                self.workspace_mut(&a).monitor = Some(tid);
+                self.workspace_mut(&b).monitor = Some(fid);
+                self.apply(model, false, fx);
+                return Ok(());
+            }
+            Command::Mode(mode) => {
+                if !self.config.modes.contains_key(mode) {
+                    return Err(format!("there is no binding mode {mode:?}"));
+                }
+                if *mode != self.mode {
+                    self.mode = mode.clone();
+                    fx.push(self.hotkeys());
+                    fx.push(Effect::Publish(Event::ModeChanged { mode: mode.clone() }));
+                }
+                return Ok(());
+            }
+            Command::Volume(v) => {
+                let script = match v {
+                    Volume::Up => "set volume output volume ((output volume of (get volume settings)) + 6)".to_string(),
+                    Volume::Down => {
+                        "set volume output volume ((output volume of (get volume settings)) - 6)".to_string()
+                    }
+                    Volume::MuteToggle => {
+                        "set volume output muted (not (output muted of (get volume settings)))".to_string()
+                    }
+                    Volume::Set(n) => format!("set volume output volume {n}"),
+                };
+                fx.push(Effect::Spawn(vec!["/usr/bin/osascript".into(), "-e".into(), script]));
+                return Ok(());
+            }
+            Command::ExecAndForget(line) => {
+                fx.push(Effect::Spawn(vec!["/bin/sh".into(), "-c".into(), line.clone()]));
+                return Ok(());
+            }
+            Command::MoveMouse(target) => {
+                let window = self.current(model).and_then(|id| model.windows.get(&id)).and_then(|w| w.info.frame);
+                self.move_mouse(*target, window, fx);
+                return Ok(());
+            }
+            Command::Scratchpad => return self.scratchpad(model, now, fx),
+            _ => {}
+        }
+
+        let current = self.current(model).ok_or("no window has focus")?;
+        let ws_name = self.home.get(&current).cloned().ok_or("the focused window is not managed by Fract")?;
+        let monitor = self.monitor_of_workspace(&ws_name).ok_or("the focused window is not on a shown workspace")?;
+        let area = self.monitors[monitor].screen.visible;
+        let gaps = self.config.gaps;
+        let tiled = self.workspaces.get(&ws_name).is_some_and(|w| w.layout.contains(current));
+        let need_tiled = || if tiled { Ok(()) } else { Err("the focused window is not tiled".to_string()) };
+        let mru = self.workspaces.get(&ws_name).map(|w| w.mru.clone()).unwrap_or_default();
+        match command {
+            Command::Focus(dir) => {
+                let ws = &self.workspaces[&ws_name];
+                let target = if tiled {
+                    ws.layout.neighbor(current, *dir, &mru)
+                } else {
+                    // From a floating window: the tiled window nearest in that direction.
+                    let from =
+                        model.windows.get(&current).and_then(|w| w.info.frame).ok_or("the window has no frame")?;
+                    let frames = ws.layout.tiled_frames(area, gaps);
+                    nearest(&frames, from, *dir)
+                };
+                let target = match target {
+                    Some(t) => t,
+                    None => {
+                        // At the edge of the workspace: the next monitor that way.
+                        let m = self
+                            .resolve_monitor(&MonitorTarget::Direction(*dir))
+                            .map_err(|_| format!("no window to the {}", dir.name()))?;
+                        let ws = self.monitors[m].workspace.clone();
+                        self.switch_to(model, &ws, now, fx);
+                        return Ok(());
+                    }
+                };
+                self.focus(model, Some(target), now, fx);
+                return Ok(());
+            }
+            Command::Move(dir) => {
+                need_tiled()?;
+                let ws = self.workspace_mut(&ws_name);
+                if !ws.layout.move_window(current, *dir) {
+                    // At the edge: on to the monitor that way, if any.
+                    let m = self
+                        .resolve_monitor(&MonitorTarget::Direction(*dir))
+                        .map_err(|_| format!("cannot move further {}", dir.name()))?;
+                    let to = self.monitors[m].workspace.clone();
+                    self.move_to_workspace(current, &to);
+                    self.set_focused_workspace(&to, fx);
+                    self.focus(model, Some(current), now, fx);
+                }
+            }
+            Command::Swap(dir) => {
+                need_tiled()?;
+                let ws = self.workspace_mut(&ws_name);
+                let other = ws
+                    .layout
+                    .neighbor(current, *dir, &mru)
+                    .ok_or_else(|| format!("no window to the {}", dir.name()))?;
+                ws.layout.swap(current, other);
+            }
+            Command::JoinWith(dir) => {
+                need_tiled()?;
+                self.workspace_mut(&ws_name).layout.join_with(current, *dir)?;
+            }
+            Command::Resize(dimension, amount) => {
+                need_tiled()?;
+                if !self.workspace_mut(&ws_name).layout.resize(current, *dimension, *amount, area, gaps) {
+                    return Err("nothing to resize against in that direction".into());
+                }
+            }
+            Command::Layout(args) => {
+                let ws = &self.workspaces[&ws_name];
+                let orientation = ws.layout.parent_orientation(current);
+                let layout = ws.layout.parent_layout(current);
+                let holds = |arg: &LayoutArg| match arg {
+                    LayoutArg::Tiling => tiled,
+                    LayoutArg::Floating => !tiled,
+                    LayoutArg::Tiles => tiled && layout == Some(ContainerLayout::Tiles),
+                    LayoutArg::Accordion => tiled && layout == Some(ContainerLayout::Accordion),
+                    LayoutArg::Horizontal => orientation == Some(Orientation::Horizontal),
+                    LayoutArg::Vertical => orientation == Some(Orientation::Vertical),
+                    LayoutArg::HorizontalTiles => {
+                        orientation == Some(Orientation::Horizontal) && layout == Some(ContainerLayout::Tiles)
+                    }
+                    LayoutArg::VerticalTiles => {
+                        orientation == Some(Orientation::Vertical) && layout == Some(ContainerLayout::Tiles)
+                    }
+                    LayoutArg::HorizontalAccordion => {
+                        orientation == Some(Orientation::Horizontal) && layout == Some(ContainerLayout::Accordion)
+                    }
+                    LayoutArg::VerticalAccordion => {
+                        orientation == Some(Orientation::Vertical) && layout == Some(ContainerLayout::Accordion)
+                    }
+                };
+                let Some(arg) = args.iter().find(|a| !holds(a)).copied() else { return Ok(()) };
+                let window = model.windows.get_mut(&current).ok_or("the focused window is gone")?;
+                // Only a change between floating and tiled pins the class;
+                // turning a container keeps the window's own classification.
+                match arg {
+                    LayoutArg::Floating => window.forced = Some(Class::Float),
+                    _ if !tiled => window.forced = Some(Class::Tile),
+                    _ => {}
+                }
+                self.sync(model);
+                let ws = self.workspace_mut(&ws_name);
+                ws.touch(current);
+                let (o, l) = match arg {
+                    LayoutArg::Horizontal => (Some(Orientation::Horizontal), None),
+                    LayoutArg::Vertical => (Some(Orientation::Vertical), None),
+                    LayoutArg::Tiles => (None, Some(ContainerLayout::Tiles)),
+                    LayoutArg::Accordion => (None, Some(ContainerLayout::Accordion)),
+                    LayoutArg::HorizontalTiles => (Some(Orientation::Horizontal), Some(ContainerLayout::Tiles)),
+                    LayoutArg::VerticalTiles => (Some(Orientation::Vertical), Some(ContainerLayout::Tiles)),
+                    LayoutArg::HorizontalAccordion => (Some(Orientation::Horizontal), Some(ContainerLayout::Accordion)),
+                    LayoutArg::VerticalAccordion => (Some(Orientation::Vertical), Some(ContainerLayout::Accordion)),
+                    LayoutArg::Floating | LayoutArg::Tiling => (None, None),
+                };
+                if let Some(l) = l {
+                    ws.layout.set_parent_layout(current, l);
+                }
+                if let Some(o) = o {
+                    ws.layout.set_parent_orientation(current, o);
+                }
+            }
+            Command::Fullscreen(toggle) => {
+                need_tiled()?;
+                let ws = self.workspace_mut(&ws_name);
+                let on = toggle.apply(ws.layout.fullscreen == Some(current));
+                ws.layout.fullscreen = on.then_some(current);
+            }
+            Command::Close if self.focus_is_unmanaged(model) => {
+                return Err("the focused window is not managed by Fract; close it with Command-W".into());
+            }
+            Command::CloseAllWindowsButCurrent if self.focus_is_unmanaged(model) => {
+                return Err("the focused window is not managed by Fract".into());
+            }
+            Command::Close => {
+                let w = model.windows.get(&current).ok_or("the focused window is gone")?;
+                fx.push(Effect::Close { pid: w.pid, native_id: w.info.native_id });
+                return Ok(());
+            }
+            Command::CloseAllWindowsButCurrent => {
+                for id in self.workspaces[&ws_name].windows() {
+                    if id != current
+                        && let Some(w) = model.windows.get(&id)
+                    {
+                        fx.push(Effect::Close { pid: w.pid, native_id: w.info.native_id });
+                    }
+                }
+                return Ok(());
+            }
+            Command::BalanceSizes => self.workspace_mut(&ws_name).layout.balance(),
+            Command::FlattenWorkspaceTree => self.workspace_mut(&ws_name).layout.flatten(),
+            Command::MoveNodeToWorkspace { target, focus_follows_window } => {
+                let to = self.resolve_workspace(target)?;
+                if to == ws_name {
+                    return Ok(());
+                }
+                self.move_to_workspace(current, &to);
+                if *focus_follows_window && to != SCRATCHPAD {
+                    self.switch_to(model, &to, now, fx);
+                    self.focus(model, Some(current), now, fx);
+                } else {
+                    let next = self.workspace_mut(&ws_name).recent(false);
+                    self.focus(model, next, now, fx);
+                }
+            }
+            Command::MoveNodeToMonitor(target) => {
+                let m = self.resolve_monitor(target)?;
+                let to = self.monitors[m].workspace.clone();
+                self.move_to_workspace(current, &to);
+                let next = self.workspace_mut(&ws_name).recent(false);
+                self.focus(model, next, now, fx);
+            }
+            Command::Sticky(toggle) => {
+                let on = toggle.apply(self.sticky.contains(&current));
+                if on {
+                    if let Some(w) = model.windows.get_mut(&current) {
+                        w.forced = Some(Class::Float);
+                    }
+                    self.sticky.insert(current);
+                    self.sync(model);
+                } else {
+                    self.sticky.remove(&current);
+                    // It belongs to the workspace it is shown on now.
+                    let shown = self.focused_workspace.clone();
+                    self.move_to_workspace(current, &shown);
+                }
+            }
+            _ => unreachable!("handled above or by the caller"),
+        }
+        self.collect_garbage();
+        self.apply(model, false, fx);
+        Ok(())
+    }
+
+    /// The scratchpad: a hidden workspace for floating windows that come
+    /// and go on demand. With a window shown from it, sends it back; with
+    /// windows in it, shows the most recent one, centred; otherwise sends the
+    /// focused window there.
+    fn scratchpad(&mut self, model: &mut Model, now: Instant, fx: &mut Vec<Effect>) -> Result<(), String> {
+        if let Some(id) = self.summoned.take()
+            && self.home.contains_key(&id)
+        {
+            self.move_to_workspace(id, SCRATCHPAD);
+            let next = self.workspace_mut(&self.focused_workspace.clone()).recent(false);
+            self.focus(model, next, now, fx);
+        } else if let Some(id) = self.workspaces.get(SCRATCHPAD).and_then(|w| w.recent(false)) {
+            let ws = self.focused_workspace.clone();
+            self.move_to_workspace(id, &ws);
+            if let (Some(w), Some(m)) = (model.windows.get(&id), self.focused_monitor()) {
+                let size = w.info.frame.unwrap_or(Rect::new(0.0, 0.0, 800.0, 600.0));
+                self.saved.insert(id, centered(&self.monitors[m].screen.visible, size.width, size.height));
+            }
+            self.summoned = Some(id);
+            self.focus(model, Some(id), now, fx);
+        } else {
+            let current = self.current(model).ok_or("no window has focus, and the scratchpad is empty")?;
+            if !self.home.contains_key(&current) {
+                return Err("the focused window is not managed by Fract".into());
+            }
+            if let Some(w) = model.windows.get_mut(&current) {
+                w.forced = Some(Class::Float);
+            }
+            self.sync(model);
+            self.move_to_workspace(current, SCRATCHPAD);
+            let next = self.workspace_mut(&self.focused_workspace.clone()).recent(false);
+            self.focus(model, next, now, fx);
+        }
+        self.collect_garbage();
+        self.apply(model, false, fx);
+        Ok(())
+    }
+}
+
+/// The tiled window nearest to `from` in `dir`, by screen position (used
+/// from floating windows, which have no place in the tree).
+fn nearest(frames: &[(WindowId, Rect)], from: Rect, dir: Direction) -> Option<WindowId> {
+    let (cx, cy) = center(&from);
+    frames
+        .iter()
+        .filter(|(_, r)| {
+            let (x, y) = center(r);
+            match dir {
+                Direction::Left => x < cx,
+                Direction::Right => x > cx,
+                Direction::Up => y < cy,
+                Direction::Down => y > cy,
+            }
+        })
+        .min_by(|(_, a), (_, b)| {
+            let d = |r: &Rect| {
+                let (x, y) = center(r);
+                (x - cx).abs() + (y - cy).abs()
+            };
+            d(a).total_cmp(&d(b))
+        })
+        .map(|(id, _)| *id)
+}

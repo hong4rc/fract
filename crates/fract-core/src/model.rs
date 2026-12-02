@@ -19,6 +19,38 @@ pub struct Rect {
     pub height: f64,
 }
 
+impl Rect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    pub fn right(&self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f64 {
+        self.y + self.height
+    }
+
+    /// Shrinks the rectangle by `by` on every side (never below zero size).
+    pub fn inset(&self, by: f64) -> Rect {
+        Rect {
+            x: self.x + by,
+            y: self.y + by,
+            width: (self.width - 2.0 * by).max(0.0),
+            height: (self.height - 2.0 * by).max(0.0),
+        }
+    }
+
+    /// Equal within one point, which is how precisely apps report frames.
+    pub fn approx_eq(&self, other: &Rect) -> bool {
+        (self.x - other.x).abs() <= 1.0
+            && (self.y - other.y).abs() <= 1.0
+            && (self.width - other.width).abs() <= 1.0
+            && (self.height - other.height).abs() <= 1.0
+    }
+}
+
 /// Fract's own window id. It is never reused while the daemon runs, so an old
 /// id held by a script can never point at a different window. macOS window
 /// numbers, by contrast, do get reused.
@@ -111,6 +143,14 @@ pub struct Window {
     /// The class is final: it was decided (tile or float) while the window
     /// was visible. Until then it is decided again on every scan.
     pub settled: bool,
+    /// Set by `layout floating` or `layout tiling`; wins over `class`.
+    pub forced: Option<Class>,
+}
+
+impl Window {
+    pub fn effective_class(&self) -> Class {
+        self.forced.unwrap_or(self.class)
+    }
 }
 
 #[derive(Default)]
@@ -160,8 +200,8 @@ impl Model {
             app: self.apps.get(&w.pid).map(|a| a.info.name.clone()).unwrap_or_default(),
             native_id: w.info.native_id,
             title: w.info.title.clone(),
-            class: w.class,
-            rule: w.rule.clone(),
+            class: w.effective_class(),
+            rule: if w.forced.is_some() { "layout-command".into() } else { w.rule.clone() },
             frame: w.info.frame,
             minimized: w.info.minimized,
             fullscreen: w.info.fullscreen,
@@ -183,6 +223,12 @@ impl Model {
     /// once Fract lays windows out.
     pub fn tree(&self) -> Tree {
         Tree {
+            enabled: false,
+            mode: "main".into(),
+            focused_workspace: None,
+            monitors: Vec::new(),
+            workspaces: Vec::new(),
+            other_window_manager: None,
             focused: self.focused_window(),
             frontmost: self.frontmost,
             apps: self

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::classify::Class;
+use crate::layout::NodeView;
 use crate::model::{AppPolicy, AppState, Rect, WindowId};
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -28,6 +29,15 @@ pub enum Request {
         window_id: u64,
     },
     Subscribe,
+    /// A command in the command language, split into words:
+    /// `{"cmd":"run","args":["focus","left"]}`.
+    Run {
+        args: Vec<String>,
+    },
+    /// Bring back every window a previous run left off screen (tiling off).
+    Recover,
+    /// Bring every window back on screen and quit.
+    Quit,
 }
 
 /// Reads one request line. Rejects other protocol versions by name.
@@ -99,22 +109,85 @@ pub struct AppWindows {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Tree {
+    /// Fract is managing (tiling) windows.
+    pub enabled: bool,
+    pub mode: String,
+    pub focused_workspace: Option<String>,
+    pub monitors: Vec<MonitorView>,
+    /// While enabled: every workspace with its tree and floating windows.
+    pub workspaces: Vec<WorkspaceView>,
+    /// Another running window manager, which keeps tiling off.
+    pub other_window_manager: Option<String>,
     pub focused: Option<WindowId>,
     pub frontmost: Option<i32>,
     pub apps: Vec<AppWindows>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MonitorView {
+    pub id: u32,
+    pub name: String,
+    pub main: bool,
+    pub frame: Rect,
+    pub visible: Rect,
+    pub workspace: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct WorkspaceView {
+    pub name: String,
+    /// Shown on a monitor.
+    pub visible: bool,
+    pub focused: bool,
+    pub monitor: Option<u32>,
+    pub layout: NodeView,
+    pub floating: Vec<WindowId>,
 }
 
 /// Something that changed, as sent to `subscribe` clients.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
-    AppLaunched { app: AppView },
-    AppChanged { app: AppView },
-    AppTerminated { pid: i32 },
-    WindowCreated { window: WindowView },
-    WindowChanged { window: WindowView },
-    WindowDestroyed { id: WindowId, pid: i32 },
-    FocusChanged { window: Option<WindowId>, pid: Option<i32> },
+    AppLaunched {
+        app: AppView,
+    },
+    AppChanged {
+        app: AppView,
+    },
+    AppTerminated {
+        pid: i32,
+    },
+    WindowCreated {
+        window: WindowView,
+    },
+    WindowChanged {
+        window: WindowView,
+    },
+    WindowDestroyed {
+        id: WindowId,
+        pid: i32,
+    },
+    FocusChanged {
+        window: Option<WindowId>,
+        pid: Option<i32>,
+    },
+    EnabledChanged {
+        enabled: bool,
+        reason: String,
+    },
+    /// The focused workspace's tree changed.
+    LayoutChanged {
+        layout: NodeView,
+    },
+    WorkspaceChanged {
+        workspace: String,
+        previous: Option<String>,
+    },
+    ModeChanged {
+        mode: String,
+    },
 }
 
 pub fn event_line(event: &Event) -> String {
@@ -127,7 +200,9 @@ mod tests {
 
     #[test]
     fn requests_round_trip_with_version() {
-        for r in [Request::Ping, Request::ListWindows, Request::DebugWindow { window_id: 42 }, Request::Subscribe] {
+        let run = Request::Run { args: vec!["focus".into(), "left".into()] };
+        for r in [Request::Ping, Request::ListWindows, Request::DebugWindow { window_id: 42 }, Request::Subscribe, run]
+        {
             let line = request_line(&r);
             assert!(line.contains("\"v\":1"), "{line}");
             assert_eq!(parse_request(&line).unwrap(), r);
