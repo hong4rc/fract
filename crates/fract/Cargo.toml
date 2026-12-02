@@ -1,0 +1,20 @@
+[package]
+name = "fract"
+description = "A keyboard-first tiling window manager for macOS: daemon and command-line client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fract"
+path = "src/main.rs"
+
+[dependencies]
+fract-core.workspace = true
+fract-macos.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true

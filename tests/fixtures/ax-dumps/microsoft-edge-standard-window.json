@@ -1,0 +1,151 @@
+{
+  "app": {
+    "bundle-id": "com.microsoft.edgemac",
+    "hidden": false,
+    "name": "Microsoft Edge",
+    "pid": 1722,
+    "policy": "regular",
+    "state": "ready",
+    "windows": 2,
+    "without-id": 0
+  },
+  "app-focused": true,
+  "attributes": {
+    "AXActivationPoint": {
+      "x": -1.0,
+      "y": 983.0
+    },
+    "AXCancelButton": {
+      "error": "<redacted>"
+    },
+    "AXChildren": {
+      "count": 4,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXChildrenInNavigationOrder": {
+      "count": 4,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXCloseButton": {
+      "role": "AXButton",
+      "subrole": "AXCloseButton",
+      "title": null
+    },
+    "AXDefaultButton": {
+      "error": "<redacted>"
+    },
+    "AXDocument": "<redacted>",
+    "AXFocused": false,
+    "AXFrame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 0.0,
+      "y": 33.0
+    },
+    "AXFullScreen": false,
+    "AXFullScreenButton": {
+      "role": "AXButton",
+      "subrole": "AXFullScreenButton",
+      "title": null
+    },
+    "AXGrowArea": {
+      "error": "<redacted>"
+    },
+    "AXMain": true,
+    "AXMinimizeButton": {
+      "role": "AXButton",
+      "subrole": "AXMinimizeButton",
+      "title": null
+    },
+    "AXMinimized": false,
+    "AXModal": false,
+    "AXParent": {
+      "role": "AXApplication",
+      "subrole": null,
+      "title": "<redacted>"
+    },
+    "AXPosition": {
+      "x": 0.0,
+      "y": 33.0
+    },
+    "AXProxy": {
+      "error": "<redacted>"
+    },
+    "AXRole": "AXWindow",
+    "AXRoleDescription": "standard window",
+    "AXSections": {
+      "count": 2,
+      "items": [
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXSize": {
+      "height": 948.0,
+      "width": 1512.0
+    },
+    "AXSubrole": "AXStandardWindow",
+    "AXTitle": "<redacted>",
+    "AXTitleUIElement": {
+      "error": "<redacted>"
+    },
+    "AXToolbarButton": {
+      "error": "<redacted>"
+    },
+    "AXZoomButton": {
+      "role": "AXButton",
+      "subrole": "AXFullScreenButton",
+      "title": null
+    }
+  },
+  "read": {
+    "close-button": true,
+    "frame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 0.0,
+      "y": 33.0
+    },
+    "fullscreen": false,
+    "fullscreen-button": true,
+    "main": true,
+    "minimize-button": true,
+    "minimized": false,
+    "native-id": 73,
+    "role": "AXWindow",
+    "subrole": "AXStandardWindow",
+    "title": "<redacted>",
+    "zoom-button": true
+  },
+  "settled": true,
+  "window": {
+    "app": "Microsoft Edge",
+    "class": "tile",
+    "focused": true,
+    "frame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 0.0,
+      "y": 33.0
+    },
+    "fullscreen": false,
+    "id": 2,
+    "minimized": false,
+    "native-id": 73,
+    "pid": 1722,
+    "role": "AXWindow",
+    "rule": "standard-window",
+    "subrole": "AXStandardWindow",
+    "title": "<redacted>"
+  }
+}

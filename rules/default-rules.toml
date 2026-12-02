@@ -1,0 +1,82 @@
+# Fract's built-in window classification table.
+#
+# Rules are checked top to bottom; the first rule whose every field matches
+# decides. A field that a rule leaves out matches anything.
+#
+#   class               tile (laid out), float (tracked, not laid out), ignore (left alone)
+#   bundle-id, role, subrole, title
+#                       one string or a list of strings (any of them); "" matches a missing value
+#   app-policy          "regular" (Dock app) or "accessory" (menu bar agent)
+#   close-button, fullscreen-button, minimize-button, zoom-button
+#                       true when the title-bar button is present (fullscreen: present and enabled)
+#   any-button          true when at least one of those four buttons is present
+#   main, focused       the window is the app's main or focused window
+#
+# A window keeps its class once it has been classified as tile or float while
+# visible, because macOS reports minimized windows and windows of hidden apps as
+# dialogs. Ignored windows are checked again on every scan, because many windows
+# start untitled and without buttons and only get them a moment later.
+#
+# Derived from AeroSpace's isWindowHeuristic and isDialogHeuristic
+# (Sources/AppBundle/model/AxUiElementWindowType.swift), rewritten as data.
+
+[[rule]]
+name = "accessory-app-without-close-button"   # tooltips, heads-up displays, menu bar panels
+app-policy = "accessory"
+close-button = false
+class = "ignore"
+
+[[rule]]
+name = "untitled-buttonless-background-window"   # find bars, drop-downs, login sheets
+title = ["", "Window"]
+any-button = false
+main = false
+focused = false
+class = "ignore"
+
+[[rule]]
+name = "standard-window"
+subrole = "AXStandardWindow"
+fullscreen-button = true
+class = "tile"
+
+[[rule]]
+# These apps draw normal windows without an enabled fullscreen button.
+name = "standard-window-of-app-without-fullscreen-button"
+subrole = "AXStandardWindow"
+bundle-id = [
+  "com.apple.ActivityMonitor",
+  "com.github.wez.wezterm",
+  "com.google.Chrome",           # a tab dragged out briefly has no fullscreen button
+  "com.googlecode.iterm2",
+  "com.microsoft.VSCode",
+  "com.vscodium",
+  "com.valvesoftware.steam.helper",
+  "net.kovidgoyal.kitty",
+  "org.alacritty",
+  "org.gimp.gimp-2.10",
+  "org.gnu.Emacs",
+]
+class = "tile"
+
+[[rule]]
+name = "qutebrowser-undecorated-window"   # reports AXDialog when decorations are off
+bundle-id = "org.qutebrowser.qutebrowser"
+subrole = ["AXStandardWindow", "AXDialog"]
+class = "tile"
+
+[[rule]]
+# Settings windows, calculators, "About this Mac", copy progress: windows not
+# designed to be large.
+name = "fixed-size-window"
+subrole = "AXStandardWindow"
+class = "float"
+
+[[rule]]
+name = "dialog"
+subrole = ["AXDialog", "AXSystemDialog", "AXFloatingWindow"]
+class = "float"
+
+[[rule]]
+name = "not-a-window"   # unknown or missing subrole
+class = "ignore"

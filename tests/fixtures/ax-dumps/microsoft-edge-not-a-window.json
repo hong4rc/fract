@@ -1,0 +1,137 @@
+{
+  "app": {
+    "bundle-id": "com.microsoft.edgemac",
+    "hidden": false,
+    "name": "Microsoft Edge",
+    "pid": 1722,
+    "policy": "regular",
+    "state": "ready",
+    "windows": 2,
+    "without-id": 0
+  },
+  "app-focused": false,
+  "attributes": {
+    "AXActivationPoint": {
+      "x": -1.0,
+      "y": 983.0
+    },
+    "AXCancelButton": {
+      "error": "<redacted>"
+    },
+    "AXChildren": {
+      "count": 1,
+      "items": [
+        "<redacted>"
+      ]
+    },
+    "AXChildrenInNavigationOrder": {
+      "count": 1,
+      "items": [
+        "<redacted>"
+      ]
+    },
+    "AXCloseButton": {
+      "error": "<redacted>"
+    },
+    "AXDefaultButton": {
+      "error": "<redacted>"
+    },
+    "AXDocument": "",
+    "AXFocused": false,
+    "AXFrame": {
+      "height": 76.0,
+      "width": 359.0,
+      "x": 604.0,
+      "y": 109.0
+    },
+    "AXFullScreen": false,
+    "AXFullScreenButton": {
+      "error": "<redacted>"
+    },
+    "AXGrowArea": {
+      "error": "<redacted>"
+    },
+    "AXMain": false,
+    "AXMinimizeButton": {
+      "error": "<redacted>"
+    },
+    "AXMinimized": false,
+    "AXModal": false,
+    "AXParent": {
+      "role": "AXApplication",
+      "subrole": null,
+      "title": "<redacted>"
+    },
+    "AXPosition": {
+      "x": 604.0,
+      "y": 109.0
+    },
+    "AXProxy": {
+      "error": "<redacted>"
+    },
+    "AXRole": "AXWindow",
+    "AXRoleDescription": "window",
+    "AXSections": {
+      "count": 2,
+      "items": [
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXSize": {
+      "height": 76.0,
+      "width": 359.0
+    },
+    "AXSubrole": "AXUnknown",
+    "AXTitle": "<redacted>",
+    "AXTitleUIElement": {
+      "error": "<redacted>"
+    },
+    "AXToolbarButton": {
+      "error": "<redacted>"
+    },
+    "AXZoomButton": {
+      "error": "<redacted>"
+    }
+  },
+  "read": {
+    "close-button": false,
+    "frame": {
+      "height": 76.0,
+      "width": 359.0,
+      "x": 604.0,
+      "y": 109.0
+    },
+    "fullscreen": false,
+    "fullscreen-button": false,
+    "main": false,
+    "minimize-button": false,
+    "minimized": false,
+    "native-id": 1104,
+    "role": "AXWindow",
+    "subrole": "AXUnknown",
+    "title": "<redacted>",
+    "zoom-button": false
+  },
+  "settled": false,
+  "window": {
+    "app": "Microsoft Edge",
+    "class": "ignore",
+    "focused": false,
+    "frame": {
+      "height": 76.0,
+      "width": 359.0,
+      "x": 604.0,
+      "y": 109.0
+    },
+    "fullscreen": false,
+    "id": 1,
+    "minimized": false,
+    "native-id": 1104,
+    "pid": 1722,
+    "role": "AXWindow",
+    "rule": "not-a-window",
+    "subrole": "AXUnknown",
+    "title": "<redacted>"
+  }
+}

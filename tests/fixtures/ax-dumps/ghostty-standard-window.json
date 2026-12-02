@@ -1,0 +1,166 @@
+{
+  "app": {
+    "bundle-id": "com.mitchellh.ghostty",
+    "hidden": false,
+    "name": "Ghostty",
+    "pid": 1717,
+    "policy": "regular",
+    "state": "ready",
+    "windows": 1,
+    "without-id": 0
+  },
+  "app-focused": true,
+  "attributes": {
+    "AXActivationPoint": {
+      "x": 1541.0,
+      "y": 966.0
+    },
+    "AXCancelButton": {
+      "error": "<redacted>"
+    },
+    "AXChildren": {
+      "count": 8,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXChildrenInNavigationOrder": {
+      "count": 8,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXCloseButton": {
+      "role": "AXButton",
+      "subrole": "AXCloseButton",
+      "title": null
+    },
+    "AXDefaultButton": {
+      "error": "<redacted>"
+    },
+    "AXDocument": "<redacted>",
+    "AXFocused": false,
+    "AXFrame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 950.0
+    },
+    "AXFullScreen": false,
+    "AXFullScreenButton": {
+      "role": "AXButton",
+      "subrole": "AXFullScreenButton",
+      "title": null
+    },
+    "AXGrowArea": {
+      "error": "<redacted>"
+    },
+    "AXIdentifier": "TerminalWindowRestoration",
+    "AXMain": true,
+    "AXMinimizeButton": {
+      "role": "AXButton",
+      "subrole": "AXMinimizeButton",
+      "title": null
+    },
+    "AXMinimized": false,
+    "AXModal": false,
+    "AXParent": {
+      "role": "AXApplication",
+      "subrole": null,
+      "title": "<redacted>"
+    },
+    "AXPosition": {
+      "x": 1511.0,
+      "y": 950.0
+    },
+    "AXProxy": {
+      "role": "AXImage",
+      "subrole": null,
+      "title": "<redacted>"
+    },
+    "AXRole": "AXWindow",
+    "AXRoleDescription": "standard window",
+    "AXSections": {
+      "count": 4,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXSize": {
+      "height": 948.0,
+      "width": 1512.0
+    },
+    "AXSubrole": "AXStandardWindow",
+    "AXTitle": "<redacted>",
+    "AXTitleUIElement": {
+      "role": "AXStaticText",
+      "subrole": null,
+      "title": null
+    },
+    "AXToolbarButton": {
+      "error": "<redacted>"
+    },
+    "AXZoomButton": {
+      "role": "AXButton",
+      "subrole": "AXFullScreenButton",
+      "title": null
+    }
+  },
+  "read": {
+    "close-button": true,
+    "frame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 950.0
+    },
+    "fullscreen": false,
+    "fullscreen-button": true,
+    "main": true,
+    "minimize-button": true,
+    "minimized": false,
+    "native-id": 69,
+    "role": "AXWindow",
+    "subrole": "AXStandardWindow",
+    "title": "<redacted>",
+    "zoom-button": true
+  },
+  "settled": true,
+  "window": {
+    "app": "Ghostty",
+    "class": "tile",
+    "focused": false,
+    "frame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 950.0
+    },
+    "fullscreen": false,
+    "id": 8,
+    "minimized": false,
+    "native-id": 69,
+    "pid": 1717,
+    "role": "AXWindow",
+    "rule": "standard-window",
+    "subrole": "AXStandardWindow",
+    "title": "<redacted>"
+  }
+}

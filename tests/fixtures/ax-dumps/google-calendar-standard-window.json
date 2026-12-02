@@ -1,0 +1,151 @@
+{
+  "app": {
+    "bundle-id": "com.microsoft.edgemac.app.kjbdgfilnfhdoflbpgamdcdgpehopbep",
+    "hidden": false,
+    "name": "Google Calendar",
+    "pid": 45659,
+    "policy": "regular",
+    "state": "ready",
+    "windows": 1,
+    "without-id": 0
+  },
+  "app-focused": true,
+  "attributes": {
+    "AXActivationPoint": {
+      "x": -1.0,
+      "y": 983.0
+    },
+    "AXCancelButton": {
+      "error": "<redacted>"
+    },
+    "AXChildren": {
+      "count": 4,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXChildrenInNavigationOrder": {
+      "count": 4,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXCloseButton": {
+      "role": "AXButton",
+      "subrole": "AXCloseButton",
+      "title": null
+    },
+    "AXDefaultButton": {
+      "error": "<redacted>"
+    },
+    "AXDocument": {
+      "error": "<redacted>"
+    },
+    "AXFocused": false,
+    "AXFrame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 944.0
+    },
+    "AXFullScreen": false,
+    "AXFullScreenButton": {
+      "role": "AXButton",
+      "subrole": "AXFullScreenButton",
+      "title": null
+    },
+    "AXGrowArea": {
+      "error": "<redacted>"
+    },
+    "AXMain": true,
+    "AXMinimizeButton": {
+      "role": "AXButton",
+      "subrole": "AXMinimizeButton",
+      "title": null
+    },
+    "AXMinimized": false,
+    "AXModal": false,
+    "AXParent": {
+      "role": "AXApplication",
+      "subrole": null,
+      "title": "<redacted>"
+    },
+    "AXPosition": {
+      "x": 1511.0,
+      "y": 944.0
+    },
+    "AXProxy": {
+      "error": "<redacted>"
+    },
+    "AXRole": "AXWindow",
+    "AXRoleDescription": "standard window",
+    "AXSections": {
+      "error": "<redacted>"
+    },
+    "AXSize": {
+      "height": 948.0,
+      "width": 1512.0
+    },
+    "AXSubrole": "AXStandardWindow",
+    "AXTitle": {
+      "error": "<redacted>"
+    },
+    "AXTitleUIElement": {
+      "error": "<redacted>"
+    },
+    "AXToolbarButton": {
+      "error": "<redacted>"
+    },
+    "AXZoomButton": {
+      "role": "AXButton",
+      "subrole": "AXFullScreenButton",
+      "title": null
+    }
+  },
+  "read": {
+    "close-button": true,
+    "frame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 944.0
+    },
+    "fullscreen": false,
+    "fullscreen-button": true,
+    "main": true,
+    "minimize-button": true,
+    "minimized": false,
+    "native-id": 399,
+    "role": "AXWindow",
+    "subrole": "AXStandardWindow",
+    "title": "",
+    "zoom-button": true
+  },
+  "settled": true,
+  "window": {
+    "app": "Google Calendar",
+    "class": "tile",
+    "focused": false,
+    "frame": {
+      "height": 948.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 944.0
+    },
+    "fullscreen": false,
+    "id": 6,
+    "minimized": false,
+    "native-id": 399,
+    "pid": 45659,
+    "role": "AXWindow",
+    "rule": "standard-window",
+    "subrole": "AXStandardWindow",
+    "title": ""
+  }
+}

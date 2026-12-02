@@ -1,0 +1,164 @@
+{
+  "app": {
+    "bundle-id": "com.apple.ActivityMonitor",
+    "hidden": false,
+    "name": "Activity Monitor",
+    "pid": 1723,
+    "policy": "regular",
+    "state": "ready",
+    "windows": 1,
+    "without-id": 0
+  },
+  "app-focused": true,
+  "attributes": {
+    "AXActivationPoint": {
+      "x": 1521.0,
+      "y": 946.0
+    },
+    "AXCancelButton": {
+      "error": "<redacted>"
+    },
+    "AXChildren": {
+      "count": 8,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXChildrenInNavigationOrder": {
+      "count": 8,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXCloseButton": {
+      "role": "AXButton",
+      "subrole": "AXCloseButton",
+      "title": null
+    },
+    "AXDefaultButton": {
+      "error": "<redacted>"
+    },
+    "AXDocument": {
+      "error": "<redacted>"
+    },
+    "AXFocused": false,
+    "AXFrame": {
+      "height": 949.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 930.0
+    },
+    "AXFullScreen": false,
+    "AXFullScreenButton": {
+      "error": "<redacted>"
+    },
+    "AXGrowArea": {
+      "error": "<redacted>"
+    },
+    "AXIdentifier": "_NS:6",
+    "AXMain": true,
+    "AXMinimizeButton": {
+      "role": "AXButton",
+      "subrole": "AXMinimizeButton",
+      "title": null
+    },
+    "AXMinimized": false,
+    "AXModal": false,
+    "AXParent": {
+      "role": "AXApplication",
+      "subrole": null,
+      "title": "<redacted>"
+    },
+    "AXPosition": {
+      "x": 1511.0,
+      "y": 930.0
+    },
+    "AXProxy": {
+      "error": "<redacted>"
+    },
+    "AXRole": "AXWindow",
+    "AXRoleDescription": "standard window",
+    "AXSections": {
+      "count": 4,
+      "items": [
+        "<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted>"
+      ]
+    },
+    "AXSize": {
+      "height": 949.0,
+      "width": 1512.0
+    },
+    "AXSubrole": "AXStandardWindow",
+    "AXTitle": "<redacted>",
+    "AXTitleUIElement": {
+      "role": "AXStaticText",
+      "subrole": null,
+      "title": null
+    },
+    "AXToolbarButton": {
+      "error": "<redacted>"
+    },
+    "AXZoomButton": {
+      "role": "AXButton",
+      "subrole": "AXZoomButton",
+      "title": null
+    }
+  },
+  "read": {
+    "close-button": true,
+    "frame": {
+      "height": 949.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 930.0
+    },
+    "fullscreen": false,
+    "fullscreen-button": false,
+    "main": true,
+    "minimize-button": true,
+    "minimized": false,
+    "native-id": 70,
+    "role": "AXWindow",
+    "subrole": "AXStandardWindow",
+    "title": "<redacted>",
+    "zoom-button": true
+  },
+  "settled": true,
+  "window": {
+    "app": "Activity Monitor",
+    "class": "tile",
+    "focused": false,
+    "frame": {
+      "height": 949.0,
+      "width": 1512.0,
+      "x": 1511.0,
+      "y": 930.0
+    },
+    "fullscreen": false,
+    "id": 5,
+    "minimized": false,
+    "native-id": 70,
+    "pid": 1723,
+    "role": "AXWindow",
+    "rule": "standard-window-of-app-without-fullscreen-button",
+    "subrole": "AXStandardWindow",
+    "title": "<redacted>"
+  }
+}
