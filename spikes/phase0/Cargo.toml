@@ -1,0 +1,32 @@
+# Phase 0 spikes: throwaway probes that answer the platform questions in
+# plans/261202-1142-fract-architecture/plan.md before the real code starts.
+# Not part of the product; kept in the repository so the findings can be re-run.
+[package]
+name = "fract-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "fract"
+path = "src/main.rs"
+
+[[bin]]
+name = "testwin"
+path = "src/bin/testwin.rs"
+
+[dependencies]
+objc2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSGeometry", "NSThread"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSRunningApplication", "NSWorkspace", "NSWindow", "NSResponder", "NSGraphics"] }
+objc2-core-foundation = { version = "0.3", features = ["std", "CFArray", "CFDictionary", "CFString", "CFNumber", "CFRunLoop", "CFCGTypes", "CFBase", "CFDate", "CFMachPort"] }
+objc2-core-graphics = { version = "0.3", features = ["CGWindow", "CGDirectDisplay", "CGGeometry", "CGEvent", "CGEventTypes", "CGRemoteOperation"] }
+objc2-application-services = { version = "0.3", features = ["AXUIElement", "AXError", "AXValue", "AXConstants", "AXAttributeConstants", "AXNotificationConstants", "AXRoleConstants", "AXActionConstants", "HIServices"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
