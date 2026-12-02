@@ -157,7 +157,10 @@ check "workspace-back-and-forth returns" "[.[] | select(.id != $W)] | all(.[]; o
 
 run layout floating
 F_ID=$(focused_id)
-check "layout floating takes the window out of the tiles" "[.[] | select(.id != $F_ID) | select(on_screen(.frame))] | all(.[]; near(.frame.width; \$v.width / 2))"
+# Workspace 1 holds two windows now (one went to workspace 2): the one left in
+# the tiles fills the screen, and the floating one keeps its half.
+check "layout floating takes the window out of the tiles" \
+  "([.[] | select(.id != $F_ID) | select(on_screen(.frame))] | length == 1 and all(.[]; near(.frame.width; \$v.width))) and ([.[] | select(.id == $F_ID)][0].frame | near(.width; \$v.width / 2))"
 run layout tiling
 
 # Crash safety: kill -9 while a window is parked; the restart brings it back.

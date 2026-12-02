@@ -11,7 +11,17 @@ VERSION=${2:-0.0.0}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 APP=${APP:-"$ROOT/dist/Fract.app"}
 
-rm -rf "$APP"
+# Signing asks for the keychain password, so a bundle that already holds this
+# exact binary with a valid signature is kept as it is. The hash of the
+# unsigned binary lives next to the bundle (a file inside would break the seal).
+STAMP="$APP.source-sha256"
+SUM="$(shasum -a 256 "$BIN" | cut -d' ' -f1) $VERSION"
+if [[ -f $STAMP && $(cat "$STAMP") == "$SUM" ]] && codesign --verify --strict "$APP" 2>/dev/null; then
+  echo "unchanged $APP"
+  exit 0
+fi
+
+rm -rf "$APP" "$STAMP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/fract"
 cat >"$APP/Contents/Info.plist" <<PLIST
@@ -31,4 +41,5 @@ cat >"$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 codesign --force --sign "Fract Local Signing" --identifier dev.fract.Fract --options runtime "$APP"
+echo "$SUM" >"$STAMP"
 echo "built $APP"

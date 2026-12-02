@@ -37,7 +37,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         _ => {
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
-            if let Err(e) = fract_core::command::parse_words(&words) {
+            if let Err(e) = fract_core::command::parse_targeted(&words) {
                 eprintln!("fract: {e}; see fract help");
                 return 2;
             }
