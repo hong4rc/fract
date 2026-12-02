@@ -279,6 +279,9 @@ pub struct Tiling {
     session_hints: HashMap<(String, u64), String>,
     /// All remembered hints (loaded and saved by the daemon).
     pub hint_store: HintStore,
+    /// For automated tests: manage only the windows of these processes and
+    /// leave every other window alone (`fract daemon --only-pid <pid>`).
+    pub only_pids: Option<HashSet<i32>>,
     hints_saved_at: Option<Instant>,
     last_journal: Option<Option<Journal>>,
     last_views: Option<Vec<WorkspaceView>>,
@@ -342,6 +345,7 @@ impl Tiling {
             callbacks: Vec::new(),
             session_hints: HashMap::new(),
             hint_store: HintStore::default(),
+            only_pids: None,
             hints_saved_at: None,
             last_journal: None,
             last_views: None,
@@ -739,8 +743,13 @@ impl Tiling {
     /// anything changed.
     pub fn sync(&mut self, model: &mut Model) -> bool {
         let mut changed = false;
-        let managed: Vec<WindowId> =
-            model.windows.values().filter(|w| w.effective_class() != Class::Ignore).map(|w| w.id).collect();
+        let only = self.only_pids.as_ref();
+        let managed: Vec<WindowId> = model
+            .windows
+            .values()
+            .filter(|w| w.effective_class() != Class::Ignore && only.is_none_or(|p| p.contains(&w.pid)))
+            .map(|w| w.id)
+            .collect();
         let managed_set: HashSet<WindowId> = managed.iter().copied().collect();
         let gone: Vec<WindowId> = self.home.keys().filter(|id| !managed_set.contains(id)).copied().collect();
         for id in gone {

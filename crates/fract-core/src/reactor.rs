@@ -1479,6 +1479,18 @@ mod tests {
     }
 
     #[test]
+    fn a_test_run_manages_only_the_named_process() {
+        let mut r = started();
+        r.tiling.only_pids = Some([2].into_iter().collect());
+        r.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        snap_frames(&mut r, &[(10, SCREEN), (11, SCREEN)], 10);
+        r.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
+        assert!(tiled(&r).is_empty(), "app 1's windows are left alone");
+        with_second_app_on_workspace_2(&mut r);
+        assert_eq!(r.tiling.workspace_of(r.model.by_native[&(2, 20)]), Some("2"));
+    }
+
+    #[test]
     fn window_rules_float_and_place_new_windows() {
         let mut r = tiling();
         r.set_config(

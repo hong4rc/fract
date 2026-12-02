@@ -21,9 +21,10 @@ mod tools;
 const USAGE: &str = "\
 usage: fract <command>
 
-  daemon [--timing] [--config <file>]
+  daemon [--timing] [--config <file>] [--only-pid <pid>]
                            run the daemon (start it with: open -g Fract.app --args daemon);
-                           --timing logs how long each command takes
+                           --timing logs how long each command takes;
+                           --only-pid <pid> (for tests) manages only that process's windows
   ping                     check that the daemon is running
   list-apps [--json]       apps Fract watches
   list-windows [--workspace <name>|focused] [--format <text>] [--json]

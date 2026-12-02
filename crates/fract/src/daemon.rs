@@ -81,15 +81,21 @@ struct Options {
     /// Log how long each command takes, from request to frames written.
     timing: bool,
     config: PathBuf,
+    /// For automated tests: manage only these processes' windows.
+    only_pids: Vec<i32>,
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
-    let mut opts = Options { timing: false, config: paths::config() };
+    let mut opts = Options { timing: false, config: paths::config(), only_pids: Vec::new() };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--timing" => opts.timing = true,
             "--config" => opts.config = it.next().ok_or("--config needs a path")?.into(),
+            "--only-pid" => {
+                let pid = it.next().and_then(|p| p.parse().ok()).ok_or("--only-pid needs a process id")?;
+                opts.only_pids.push(pid);
+            }
             other => return Err(format!("unknown daemon option {other:?}")),
         }
     }
@@ -184,8 +190,13 @@ pub fn run(args: &[String]) -> i32 {
         });
     }
     server::serve(listener, tx);
+    let mut reactor = Reactor::new(Rules::builtin());
+    if !opts.only_pids.is_empty() {
+        log!("test mode: managing only the windows of process {:?}", opts.only_pids);
+        reactor.tiling.only_pids = Some(opts.only_pids.iter().copied().collect());
+    }
     let daemon = Daemon {
-        reactor: Reactor::new(Rules::builtin()),
+        reactor,
         threads: HashMap::new(),
         subscribers: Vec::new(),
         sink: sink.clone(),

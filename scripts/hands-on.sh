@@ -77,6 +77,17 @@ echo "(macOS may ask for your login keychain password to sign Fract; allow it.)"
 bash "$ROOT/scripts/run-daemon.sh" -- --timing --config "$CONFIG" >/dev/null
 trap finish EXIT
 
+# --- part 0: the automated test ----------------------------------------------
+echo
+echo "Part 0: the automated test (about two minutes, throwaway test windows only)."
+if bash "$ROOT/scripts/e2e.sh"; then
+  note "automated test: all checks passed (details in ~/Library/Logs/Fract/e2e.txt)"
+else
+  note "automated test: some checks FAILED (details in ~/Library/Logs/Fract/e2e.txt)"
+fi
+# e2e.sh restarts AeroSpace; part 1 quits it again.
+bash "$ROOT/scripts/run-daemon.sh" -- --timing --config "$CONFIG" >/dev/null
+
 # --- part 1: tiling and layouts ----------------------------------------------
 echo
 echo "Part 1 of 5: tiling. AeroSpace quits now and starts again at the end."
