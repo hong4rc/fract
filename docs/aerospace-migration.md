@@ -18,11 +18,19 @@ standard error. The converted file always loads; the importer checks that before
 - `accordion-padding`, `default-root-container-layout`, `default-root-container-orientation`.
 - `[[on-window-detected]]` rules that run `layout floating`, `layout tiling` or `move-node-to-workspace <name>`.
 - `[workspace-to-monitor-force-assignment]`.
-- `on-focused-monitor-changed = ['move-mouse monitor-lazy-center']`.
+- `on-focused-monitor-changed = ['move-mouse monitor-lazy-center']`, `on-focus-changed` (move-mouse and
+  exec-and-forget), `after-startup-command` (run each time tiling starts), and `exec-on-workspace-change`, which gets
+  `AEROSPACE_FOCUSED_WORKSPACE` and `AEROSPACE_PREV_WORKSPACE` as AeroSpace sets them (plus `FRACT_*` copies), so
+  sketchybar scripts keep working.
+- `persistent-workspaces`.
 - Commands: `focus`, `move`, `swap`, `join-with`, `resize`, `layout`, `fullscreen`, `close`,
   `close-all-windows-but-current`, `balance-sizes`, `flatten-workspace-tree`, `workspace`,
   `workspace-back-and-forth`, `move-node-to-workspace`, `focus-monitor`, `move-node-to-monitor`,
-  `move-workspace-to-monitor`, `mode`, `reload-config`, `enable`, `volume`, `exec-and-forget`, `move-mouse`.
+  `move-workspace-to-monitor`, `summon-workspace`, `focus-back-and-forth`, `macos-native-fullscreen`,
+  `macos-native-minimize`, `mode`, `reload-config`, `enable`, `volume`, `exec-and-forget`, `move-mouse`, with
+  `--window-id <id>` from the command line, and `workspace --auto-back-and-forth`.
+- `list-windows --workspace <name>|focused --format '%{window-id}%{tab}%{app-name}'` and
+  `list-workspaces --focused|--visible|--empty yes|no --format '%{workspace}'`, with the placeholders AeroSpace uses.
 
 ## What is different
 
@@ -30,15 +38,25 @@ standard error. The converted file always loads; the importer checks that before
 |---|---|
 | `config-version = 2` | `config-version = 1` (Fract's own numbering; the importer sets it) |
 | `start-at-login = true` | `fract service install`: a launchd agent that also restarts Fract after a crash |
-| `after-startup-command`, `exec-on-workspace-change`, `on-focus-changed` | Not supported yet |
 | `automatically-unhide-macos-hidden-apps` | Not supported; hidden apps stay hidden |
 | Rules that run `exec-and-forget` scripts | Not allowed in rules. Fract's rules can do what those scripts usually work around, see below |
-| `move-workspace-to-monitor` | The two monitors swap workspaces |
+| `move-workspace-to-monitor`, `summon-workspace` from another monitor | The two monitors swap workspaces |
+| `after-login-command` | Use `after-startup-command` |
+| The menu bar shows the workspace | The same, as plain text that updates only on a change; `menu-bar = false` hides it |
 | `enable-normalization-*` | Always on; `false` is refused |
 
-Fract additions: `lalt`, `ralt` and the other left or right modifiers in binding names; `sticky` and `scratchpad`
-commands; `exclude-bindings-for-apps = ['bundle.id']` (every key reaches those apps while they are in front);
-`if.app-has-other-windows` in rules; `fract doctor`, `fract recover`, `fract list-workspaces`, `fract list-monitors`.
+Fract additions:
+
+- `lalt`, `ralt` and the other left or right modifiers in binding names.
+- `sticky` and `scratchpad` commands; `resize width 50%` and `resize smart +10%`.
+- `exclude-bindings-for-apps = ['bundle.id']`: every key reaches those apps while they are in front.
+- `if.app-has-other-windows` in rules, and rules that wait for late window titles (below).
+- Closing the focused window or quitting its app keeps you on the workspace (the next window there gets focus), or,
+  if the workspace is now empty, returns you to the workspace you came from; the app macOS brings forward on its own is
+  ignored. AeroSpace follows macOS and can land on any workspace.
+- Dragging a tiled window's edge resizes it in the layout; dropping a tiled window onto another swaps them.
+- After a restart of the Mac, windows go back to their workspaces by app and title when tiling starts.
+- `fract doctor`, `fract recover`, `fract list-monitors`, `fract service install`.
 
 ## Rules that waited for a window title
 
