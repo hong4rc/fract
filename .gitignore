@@ -4,3 +4,6 @@ target/
 
 # Local Claude Code state (agent notes, task locks)
 /.claude/
+
+# Working notes (research, reviews, reports): kept on this Mac only.
+/plans/
