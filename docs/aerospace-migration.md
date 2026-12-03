@@ -60,7 +60,8 @@ When `start-at-login = true`, the note suggests `start-enabled = true` in the ne
 | Rules that run `exec-and-forget` scripts | Not allowed in rules. Fract's rules can do what those scripts usually work around, see below |
 | `move-workspace-to-monitor`, `summon-workspace` from another monitor | The two monitors swap workspaces |
 | `after-login-command` | Use `after-startup-command` |
-| The menu bar shows the workspace | The same, as plain text that updates only on a change; `menu-bar = false` hides it |
+| The menu bar shows the workspace | The same, as plain text that updates only on a change; `menu-bar = false` hides it. A `!` after the name means a problem the menu lists (a config that did not load, key bindings macOS refused, tiling stopped because AeroSpace started or the Accessibility permission was switched off, windows an app has not moved back yet) |
+| `exec-and-forget` from the command line | Off unless `exec-from-command-line = true`: any program that can reach Fract's socket could otherwise start programs as a child of Fract. Key bindings and callbacks can always use it |
 | `enable-normalization-*` | Always on; `false` is refused |
 
 Fract additions:
@@ -76,6 +77,10 @@ Fract additions:
   only for the window that has focus when the mouse button goes down; dragging any other tiled window snaps it back
   to its place when you let go, with no message. Click the window first, then drag it.
 - After a restart of the Mac, windows go back to their workspaces by app and title when tiling starts.
+- `command-line-titles = false` keeps window titles out of `list-windows`, `tree`, `subscribe` and `debug-window`
+  (macOS shows titles only to apps it trusts; by default Fract passes them on to any program of yours that asks).
+- Logging out, restarting or shutting down brings parked windows back first, and at the next start Fract brings back
+  any window left exactly where it parks windows, even with tiling off.
 - `fract doctor`, `fract recover`, `fract list-monitors`, `fract service install`.
 
 ## Rules that waited for a window title

@@ -1,13 +1,15 @@
 //! A plain append-only log: `~/Library/Logs/Fract/fract.log`, also echoed to
-//! standard error. Rotated once at startup when it grows past 5 MB.
+//! standard error. Rotated (to `fract.log.old`) when it grows past 5 MB, at
+//! startup and while running.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-static FILE: Mutex<Option<File>> = Mutex::new(None);
+/// The open log, its path and how many bytes it holds.
+static FILE: Mutex<Option<(File, PathBuf, u64)>> = Mutex::new(None);
 const ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[macro_export]
@@ -22,15 +24,27 @@ pub fn init(path: &Path) {
     if fs::metadata(path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
         let _ = fs::rename(path, path.with_extension("log.old"));
     }
-    let file = OpenOptions::new().create(true).append(true).open(path).ok();
-    *FILE.lock().unwrap_or_else(|e| e.into_inner()) = file;
+    *FILE.lock().unwrap_or_else(|e| e.into_inner()) = open(path);
+}
+
+fn open(path: &Path) -> Option<(File, PathBuf, u64)> {
+    let file = OpenOptions::new().create(true).append(true).open(path).ok()?;
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Some((file, path.to_path_buf(), size))
 }
 
 pub fn write(message: &str) {
     let line = format!("{} {message}\n", timestamp());
     eprint!("{line}");
-    if let Some(f) = FILE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let _ = f.write_all(line.as_bytes());
+    let mut slot = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((file, path, size)) = slot.as_mut() {
+        let _ = file.write_all(line.as_bytes());
+        *size += line.len() as u64;
+        if *size > ROTATE_BYTES {
+            let path = path.clone();
+            let _ = fs::rename(&path, path.with_extension("log.old"));
+            *slot = open(&path);
+        }
     }
 }
 

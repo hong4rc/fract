@@ -50,6 +50,12 @@ pub fn hints() -> PathBuf {
     })
 }
 
+/// One file per app whose enhanced user interface is switched off during a
+/// frame write. Next to the state file.
+pub fn enhanced_markers() -> PathBuf {
+    state().with_file_name("enhanced-off")
+}
+
 /// The launchd agent that starts Fract at login and restarts it after a crash.
 pub fn launch_agent() -> PathBuf {
     home().join("Library/LaunchAgents/dev.fract.Fract.plist")

@@ -10,6 +10,15 @@ config-version = 1
 # a session with: fract enable on
 start-enabled = false
 
+# Programs talking to Fract's socket (fract exec-and-forget from a terminal or
+# a script) may start programs only when this is true. Key bindings and
+# callbacks always can.
+exec-from-command-line = false
+
+# Window titles in list-windows, tree, subscribe and debug-window. false keeps
+# them from any program that talks to Fract.
+command-line-titles = true
+
 # How binding names map to keys: "qwerty" (US key positions) or "colemak"
 # (letters as typed on Colemak, like AeroSpace's colemak preset).
 key-mapping.preset = "qwerty"

@@ -82,6 +82,15 @@ pub struct Config {
     pub persistent_workspaces: Vec<String>,
     /// Show the focused workspace in the menu bar.
     pub menu_bar: bool,
+    /// `fract exec-and-forget` from the command line (or any program talking
+    /// to Fract's socket) may start programs. Off by default: such programs
+    /// would run as a child of Fract, perhaps with its Accessibility
+    /// permission. Key bindings and callbacks can always use it.
+    pub exec_from_command_line: bool,
+    /// Window titles appear in `list-windows`, `tree`, `subscribe` and
+    /// `debug-window`. macOS shows titles only to apps with a permission;
+    /// `false` keeps any program that talks to Fract from reading them.
+    pub command_line_titles: bool,
 }
 
 impl PartialEq for Config {
@@ -212,6 +221,8 @@ struct Raw {
     after_startup_command: Option<OneOrMany>,
     persistent_workspaces: Option<Vec<String>>,
     menu_bar: Option<bool>,
+    exec_from_command_line: Option<bool>,
+    command_line_titles: Option<bool>,
     gaps: Option<RawGaps>,
     mode: Option<BTreeMap<String, RawMode>>,
     on_window_detected: Option<Vec<RawRule>>,
@@ -493,6 +504,8 @@ impl Config {
             after_startup_command,
             persistent_workspaces: user.persistent_workspaces.or(base.persistent_workspaces).unwrap_or_default(),
             menu_bar: user.menu_bar.or(base.menu_bar).unwrap_or(true),
+            exec_from_command_line: user.exec_from_command_line.or(base.exec_from_command_line).unwrap_or(false),
+            command_line_titles: user.command_line_titles.or(base.command_line_titles).unwrap_or(true),
         })
     }
 }
@@ -522,6 +535,8 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "after-startup-command",
     "persistent-workspaces",
     "menu-bar",
+    "exec-from-command-line",
+    "command-line-titles",
     "gaps",
     "mode",
     "on-window-detected",

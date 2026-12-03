@@ -10,9 +10,10 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,32 @@ use crate::{ax, log};
 
 /// Where app threads deliver their results.
 pub type Sink = Arc<dyn Fn(Input) + Send + Sync>;
+
+/// A folder holding one empty file per app whose enhanced user interface
+/// Fract switched off for a frame write and has not switched back on yet.
+/// If Fract dies in between, the next run switches it back on (screen
+/// readers and other assistive tools rely on it).
+static ENHANCED_OFF: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets the marker folder. Markers from before the Mac's last start are
+/// removed: their process ids may now belong to other apps.
+pub fn set_enhanced_marker_dir(dir: PathBuf, boot_time: Option<u64>) {
+    let _ = std::fs::create_dir_all(&dir);
+    if let (Some(boot), Ok(entries)) = (boot_time, std::fs::read_dir(&dir)) {
+        for entry in entries.flatten() {
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            let secs = modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+            if secs.is_none_or(|s| s < boot) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = ENHANCED_OFF.set(dir);
+}
+
+fn enhanced_marker(pid: i32) -> Option<PathBuf> {
+    ENHANCED_OFF.get().map(|d| d.join(pid.to_string()))
+}
 
 /// How long one Accessibility call to an app may take before it counts as
 /// not responding.
@@ -161,6 +188,13 @@ fn watch(info: AppInfo, sink: Sink, rx: Receiver<Command>, safety_rescan: Durati
         subscribed: HashSet::new(),
         last_sent: None,
     };
+    // A previous run died while this app's enhanced interface was off.
+    if let Some(marker) = enhanced_marker(pid)
+        && marker.exists()
+    {
+        ax::set_bool(&w.app, "AXEnhancedUserInterface", true);
+        let _ = std::fs::remove_file(marker);
+    }
     if !w.scan() {
         return;
     }
@@ -272,7 +306,11 @@ impl Watcher {
         // tools, Chrome and Electron among them) animate every move. Turn it
         // off while writing, then restore it.
         let enhanced = ax::boolean(&self.app, "AXEnhancedUserInterface") == Some(true);
+        let marker = enhanced.then(|| enhanced_marker(self.pid)).flatten();
         if enhanced {
+            if let Some(m) = &marker {
+                let _ = std::fs::File::create(m);
+            }
             ax::set_bool(&self.app, "AXEnhancedUserInterface", false);
         }
         for (native_id, frame) in frames {
@@ -292,6 +330,9 @@ impl Watcher {
         }
         if enhanced {
             ax::set_bool(&self.app, "AXEnhancedUserInterface", true);
+            if let Some(m) = &marker {
+                let _ = std::fs::remove_file(m);
+            }
         }
         if let Some(issued) = issued {
             log!(

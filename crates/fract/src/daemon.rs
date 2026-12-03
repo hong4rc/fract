@@ -45,6 +45,9 @@ const SAFETY_RESCAN: Duration = Duration::from_secs(5);
 /// Fract tiles. One check takes well under a millisecond.
 const MANAGER_CHECK: Duration = Duration::from_secs(2);
 
+/// How often the Accessibility permission is checked while Fract tiles.
+const TRUST_CHECK: Duration = Duration::from_secs(1);
+
 /// Tiling is on; read by the manager watch thread.
 static TILING_ON: AtomicBool = AtomicBool::new(false);
 
@@ -58,6 +61,13 @@ static STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// How long a quit or `enable off` waits for apps to confirm they moved
 /// their windows back before giving up (the state file then stays).
 const CONFIRM_WAIT: Duration = Duration::from_secs(3);
+
+/// How long the start waits for every app's first scan; an app that never
+/// answers must not hold back bringing windows back.
+const STARTUP_WAIT: Duration = Duration::from_secs(5);
+
+/// How often windows that could not be moved back are tried again.
+const UNPARK_RETRY: Duration = Duration::from_secs(2);
 
 /// Everything the reactor thread receives.
 pub enum Msg {
@@ -75,6 +85,9 @@ pub enum Msg {
     StartupListed,
     /// A menu bar item was picked: a command line, or "open-config" / "quit".
     MenuPick(String),
+    /// The apps confirmed (true) or not (false) moving windows back after
+    /// tiling stopped.
+    UnparkDone(bool),
 }
 
 struct Options {
@@ -145,7 +158,10 @@ pub fn run(args: &[String]) -> i32 {
         Ok(l) => l,
         Err(e) => {
             log!("cannot open the control socket {}: {e}", socket.display());
-            return 1;
+            // Another daemon answers there: a clean exit, so launchd does
+            // not restart this one every few seconds.
+            let other_running = std::os::unix::net::UnixStream::connect(&socket).is_ok();
+            return if other_running { 0 } else { 1 };
         }
     };
     log!("listening on {}", socket.display());
@@ -163,6 +179,16 @@ pub fn run(args: &[String]) -> i32 {
         })
     };
     let journal = read_journal();
+    fract_macos::app_thread::set_enhanced_marker_dir(paths::enhanced_markers(), boot_time());
+    let _session = {
+        let tx = tx.clone();
+        fract_macos::session::observe(
+            Arc::new(move |why| {
+                let _ = tx.send(Msg::Shutdown(why));
+            }),
+            mtm,
+        )
+    };
     // Subscribe before listing, so an app that starts in between is not lost;
     // the reactor ignores the duplicate.
     let _observers = workspace::observe(sink.clone());
@@ -189,13 +215,20 @@ pub fn run(args: &[String]) -> i32 {
             let _ = tx.send(Msg::ConfigChanged);
         });
     }
-    server::serve(listener, tx);
+    server::serve(listener, tx.clone());
     let mut reactor = Reactor::new(Rules::builtin());
     if !opts.only_pids.is_empty() {
         log!("test mode: managing only the windows of process {:?}", opts.only_pids);
         reactor.tiling.only_pids = Some(opts.only_pids.iter().copied().collect());
     }
+    start_state_writer();
     let daemon = Daemon {
+        tx: tx.clone(),
+        listed_at: None,
+        started: false,
+        unpark_journal: None,
+        unpark_retry: None,
+        unpark_in_flight: false,
         reactor,
         threads: HashMap::new(),
         subscribers: Vec::new(),
@@ -284,7 +317,7 @@ fn write_hints(store: &fract_core::tiling::HintStore) {
     let store = fract_core::tiling::HintStore { boot_time: boot_time(), ..store.clone() };
     match serde_json::to_vec(&store) {
         Ok(bytes) => {
-            if let Err(e) = write_private(&paths::hints(), &bytes) {
+            if let Err(e) = write_private(&paths::hints(), &bytes, true) {
                 log!("cannot write the hints file: {e}");
             }
         }
@@ -293,35 +326,111 @@ fn write_hints(store: &fract_core::tiling::HintStore) {
 }
 
 /// Writes a file only its owner can read, through a temporary file and a
-/// rename, synced to disk first: a crash or power cut leaves the old file or
-/// the new one, never a torn one.
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// rename: a crash leaves the old file or the new one, never a torn one.
+/// With `sync`, the bytes reach the disk first, so a power cut cannot tear
+/// it either (needed only for files meant to outlive a restart).
+fn write_private(path: &std::path::Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    if sync {
+        file.sync_all()?;
+    }
     std::fs::rename(&tmp, path)
 }
 
-/// Writes the state file atomically (a crash mid-write leaves the old one),
-/// or deletes it.
-fn write_journal(journal: Option<&Journal>) {
-    let path = paths::state();
-    STATE_GENERATION.fetch_add(1, Ordering::SeqCst);
-    let result = match journal {
-        Some(j) => {
-            let j = Journal { boot_time: boot_time(), ..j.clone() };
-            serde_json::to_vec(&j).map_err(std::io::Error::other).and_then(|bytes| write_private(&path, &bytes))
+/// What the state file writer is asked to do, in order.
+enum StateWrite {
+    Save(Journal),
+    /// Delete the file, unless a newer state was saved after this
+    /// generation (tiling switched on again meanwhile).
+    Forget(u64),
+    /// Answer once everything before is on disk.
+    Flush(Sender<()>),
+}
+
+static STATE_WRITER: std::sync::OnceLock<Sender<StateWrite>> = std::sync::OnceLock::new();
+
+/// The state file is written by its own thread, so the reactor never waits
+/// for the disk; a burst of changes (a held resize key) becomes one write
+/// of the latest state. It is not synced to disk: it only has to survive a
+/// crash of Fract, and after a power cut the Mac restarts, which makes the
+/// file useless anyway (process ids do not survive that).
+fn start_state_writer() {
+    let (tx, rx) = mpsc::channel::<StateWrite>();
+    let spawned = thread::Builder::new().name("state writer".into()).spawn(move || {
+        let path = paths::state();
+        let mut pending: Option<Journal> = None;
+        let flush = |pending: &mut Option<Journal>| {
+            if let Some(j) = pending.take() {
+                let j = Journal { boot_time: boot_time(), ..j };
+                let result = serde_json::to_vec(&j)
+                    .map_err(std::io::Error::other)
+                    .and_then(|bytes| write_private(&path, &bytes, false));
+                if let Err(e) = result {
+                    log!("cannot write the state file {}: {e}", path.display());
+                }
+            }
+        };
+        while let Ok(first) = rx.recv() {
+            let mut next = Some(first);
+            while let Some(message) = next {
+                match message {
+                    StateWrite::Save(j) => pending = Some(j),
+                    StateWrite::Forget(generation) => {
+                        if STATE_GENERATION.load(Ordering::SeqCst) == generation {
+                            pending = None;
+                            match std::fs::remove_file(&path) {
+                                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                    log!("cannot delete the state file {}: {e}", path.display());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    StateWrite::Flush(done) => {
+                        flush(&mut pending);
+                        let _ = done.send(());
+                    }
+                }
+                next = rx.try_recv().ok();
+            }
+            flush(&mut pending);
         }
-        None => match std::fs::remove_file(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        },
-    };
-    if let Err(e) = result {
-        log!("cannot write the state file {}: {e}", path.display());
+    });
+    match spawned {
+        Ok(_) => {
+            let _ = STATE_WRITER.set(tx);
+        }
+        Err(e) => log!("cannot start the state file writer: {e}"),
+    }
+}
+
+/// Queues a new state file.
+fn save_journal(journal: &Journal) {
+    STATE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    if let Some(w) = STATE_WRITER.get() {
+        let _ = w.send(StateWrite::Save(journal.clone()));
+    }
+}
+
+/// Queues deleting the state file, unless a newer one is saved after
+/// `generation`.
+fn forget_journal(generation: u64) {
+    if let Some(w) = STATE_WRITER.get() {
+        let _ = w.send(StateWrite::Forget(generation));
+    }
+}
+
+/// Waits (briefly) until every queued state file change is on disk.
+fn flush_journal() {
+    let (done_tx, done_rx) = mpsc::channel();
+    if let Some(w) = STATE_WRITER.get()
+        && w.send(StateWrite::Flush(done_tx)).is_ok()
+    {
+        let _ = done_rx.recv_timeout(Duration::from_secs(2));
     }
 }
 
@@ -383,16 +492,29 @@ fn spawn(args: &[String], env: &[(String, String)]) {
     }
 }
 
-/// While tiling is on, reports another window manager starting or quitting.
+/// While tiling is on, reports another window manager starting or quitting,
+/// and the Accessibility permission being switched off or on.
 fn watch_managers(sink: Sink) {
     let spawned = thread::Builder::new().name("manager watch".into()).spawn(move || {
         let mut last: Option<Option<&str>> = None;
+        let mut trusted: Option<bool> = None;
+        let mut last_manager_check = Instant::now();
         loop {
-            thread::sleep(MANAGER_CHECK);
+            thread::sleep(TRUST_CHECK);
             if !TILING_ON.load(Ordering::Relaxed) {
                 last = None;
+                trusted = None;
                 continue;
             }
+            let now_trusted = fract_macos::is_trusted();
+            if trusted != Some(now_trusted) {
+                trusted = Some(now_trusted);
+                sink(Input::Trusted(now_trusted));
+            }
+            if last_manager_check.elapsed() < MANAGER_CHECK {
+                continue;
+            }
+            last_manager_check = Instant::now();
             let now = processes::other_window_manager();
             if last != Some(now) {
                 last = Some(now);
@@ -423,6 +545,19 @@ fn wait_for_trust() {
 
 /// The reactor thread's state: the reactor plus what carries out its effects.
 struct Daemon {
+    /// The daemon's own message channel, for helper threads to answer on.
+    tx: Sender<Msg>,
+    /// When every app running at startup had been reported.
+    listed_at: Option<Instant>,
+    /// The start (switching tiling on, or bringing windows back) has run.
+    started: bool,
+    /// The layout the last unpark came from, to try again if apps did not
+    /// confirm moving their windows back.
+    unpark_journal: Option<Journal>,
+    /// When to try bringing windows back again.
+    unpark_retry: Option<Instant>,
+    /// An unpark is waiting for the apps' confirmation.
+    unpark_in_flight: bool,
     reactor: Reactor,
     threads: HashMap<i32, AppThread>,
     subscribers: Vec<Sender<String>>,
@@ -457,7 +592,9 @@ impl Daemon {
                     let fx = self.reactor.handle(input);
                     self.apply(fx, None);
                     self.maybe_start();
+                    self.retry_unpark();
                 }
+                Msg::UnparkDone(ok) => self.unpark_done(ok),
                 Msg::Hotkey(commands, pressed) => {
                     for command in &commands {
                         if let Err(e) = self.run_command(command, pressed, None) {
@@ -473,6 +610,8 @@ impl Daemon {
                 Msg::MenuPick(pick) => self.menu_pick(&pick),
                 Msg::StartupListed => {
                     self.listed = true;
+                    self.listed_at = Some(Instant::now());
+                    self.wake_after(STARTUP_WAIT);
                     self.maybe_start();
                 }
                 Msg::Request(request, reply) => self.request(request, reply),
@@ -496,13 +635,19 @@ impl Daemon {
     /// `start-enabled` is set (restoring the previous run's workspaces), and
     /// otherwise bring back any window a previous run left parked.
     fn maybe_start(&mut self) {
+        if self.started || !self.listed {
+            return;
+        }
         let scanning = self.reactor.model.apps.values().any(|a| a.state == AppState::Scanning);
-        if !self.listed || scanning || (!self.enable_when_scanned && self.journal.is_none()) {
+        // An app that never finishes its first scan does not hold the start
+        // back for more than a few seconds.
+        if scanning && self.listed_at.is_some_and(|at| at.elapsed() < STARTUP_WAIT) {
             return;
         }
         if self.reactor.locked() {
             return; // at login or after a crash while locked: try again once unlocked
         }
+        self.started = true;
         self.refresh_other_manager();
         let journal = self.journal.take();
         if std::mem::take(&mut self.enable_when_scanned) {
@@ -513,10 +658,64 @@ impl Daemon {
             }
             self.reactor.tiling.restore_from = None;
         }
-        if journal.is_some() {
-            let fx = self.reactor.recover(journal.as_ref(), false);
+        // Windows a previous run left parked: those the state file lists,
+        // and any sitting exactly where Fract parks windows (a logout or a
+        // restart of the Mac that skipped bringing them back).
+        self.unpark_journal = journal.clone();
+        let fx = self.reactor.recover(journal.as_ref(), false);
+        self.apply(fx, None);
+    }
+
+    /// Sends `Input::Tick` after this long.
+    fn wake_after(&self, after: Duration) {
+        let sink = self.sink.clone();
+        let _ = thread::Builder::new().name("wake".into()).spawn(move || {
+            thread::sleep(after);
+            sink(Input::Tick);
+        });
+    }
+
+    /// The apps answered an unpark: all moved, or some did not.
+    fn unpark_done(&mut self, ok: bool) {
+        self.unpark_in_flight = false;
+        if ok || self.reactor.tiling.enabled {
+            self.unpark_journal = None;
+            self.unpark_retry = None;
+            let fx = self.reactor.set_problem("unpark", None);
             self.apply(fx, None);
+            return;
         }
+        let fx = self.reactor.set_problem(
+            "unpark",
+            Some(
+                "Some windows could not be brought back yet (an app is not responding); Fract keeps trying. \
+                 fract recover moves every window left off screen"
+                    .into(),
+            ),
+        );
+        self.apply(fx, None);
+        self.unpark_retry = Some(Instant::now() + UNPARK_RETRY);
+        self.wake_after(UNPARK_RETRY);
+    }
+
+    /// Tries again to bring back windows an app did not move back.
+    fn retry_unpark(&mut self) {
+        if self.reactor.tiling.enabled {
+            self.unpark_retry = None;
+            return;
+        }
+        if self.unpark_in_flight || self.unpark_retry.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        if !fract_macos::is_trusted() {
+            // Nothing can move without the permission; wait for it.
+            self.unpark_retry = Some(Instant::now() + UNPARK_RETRY);
+            self.wake_after(UNPARK_RETRY);
+            return;
+        }
+        self.unpark_retry = None;
+        let fx = self.reactor.recover(self.unpark_journal.as_ref(), false);
+        self.apply(fx, None);
     }
 
     /// A menu bar pick: a command, or opening the config, or quitting.
@@ -566,13 +765,15 @@ impl Daemon {
         let (writes, forget, rest) = split_unpark(fx);
         for effect in rest {
             if let Effect::SaveState(Some(j)) = effect {
-                write_journal(Some(&j));
+                save_journal(&j);
             }
         }
+        let generation = STATE_GENERATION.load(Ordering::SeqCst);
         let confirmations = self.send_confirmed(writes);
         if forget && wait_confirmed(confirmations) {
-            write_journal(None);
+            forget_journal(generation);
         }
+        flush_journal();
         log!("bye");
         std::process::exit(0);
     }
@@ -608,10 +809,10 @@ impl Daemon {
             self.apply(fx, None);
         }
         let (result, fx) = self.reactor.run_on(command, Instant::now(), target);
+        self.apply(fx, Some(issued));
         if self.timing {
             log!("timing: {command:?} took {:.3} ms in Fract", issued.elapsed().as_secs_f64() * 1000.0);
         }
-        self.apply(fx, Some(issued));
         result
     }
 
@@ -623,7 +824,8 @@ impl Daemon {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 let msg = format!("cannot read {}: {e}", self.config_path.display());
-                log!("{msg}");
+                let fx = self.reactor.set_problem("config", Some(format!("Config not loaded: {msg}")));
+                self.apply(fx, None);
                 return Err(msg);
             }
         };
@@ -642,12 +844,15 @@ impl Daemon {
                     config.modes.values().map(|b| b.len()).sum::<usize>()
                 );
                 self.config_text = Some(text);
-                let fx = self.reactor.set_config(config);
+                let mut fx = self.reactor.set_config(config);
+                fx.extend(self.reactor.set_problem("config", None));
                 self.apply(fx, None);
                 Ok(())
             }
             Err(e) => {
-                log!("config not loaded, keeping the previous one: {e}");
+                let fx =
+                    self.reactor.set_problem("config", Some(format!("Config not loaded, the previous one stays: {e}")));
+                self.apply(fx, None);
                 Err(e)
             }
         }
@@ -662,7 +867,17 @@ impl Daemon {
             }
             Request::Run { args } => {
                 let words: Vec<&str> = args.iter().map(String::as_str).collect();
-                let parsed = command::parse_targeted(&words);
+                let exec_allowed = self.reactor.tiling.config.exec_from_command_line;
+                let parsed = command::parse_targeted(&words).and_then(|(c, target)| match c {
+                    // Any program that can reach the socket could start
+                    // programs as a child of Fract.
+                    Command::ExecAndForget(_) if !exec_allowed => {
+                        Err("exec-and-forget from the command line is off; set exec-from-command-line = true in the \
+                         config to allow it"
+                            .to_string())
+                    }
+                    c => Ok((c, target)),
+                });
                 let line =
                     match parsed.and_then(|(c, target)| self.run_command(&c, Instant::now(), target.map(WindowId))) {
                         Ok(()) => ok_line(serde_json::Value::Null),
@@ -672,6 +887,10 @@ impl Daemon {
             }
             Request::DebugWindow { window_id } => {
                 let model = &self.reactor.model;
+                if model.hide_titles {
+                    let _ = reply.send(error_line("debug-window is off because command-line-titles = false"));
+                    return;
+                }
                 let Some(window) = model.windows.get(&WindowId(window_id)) else {
                     let _ = reply.send(error_line(&format!("no window with id {window_id}; see fract list-windows")));
                     return;
@@ -725,17 +944,27 @@ impl Daemon {
     fn apply(&mut self, fx: Vec<Effect>, issued: Option<Instant>) {
         let fx = if fx.contains(&Effect::SaveState(None)) {
             let (writes, _, rest) = split_unpark(fx);
+            if !self.reactor.tiling.enabled
+                && let Some(j) = self.reactor.tiling.restore_from.clone()
+            {
+                self.unpark_journal = Some(j); // tiling just stopped
+            }
             let confirmations = self.send_confirmed(writes);
             let generation = STATE_GENERATION.load(Ordering::SeqCst);
+            self.unpark_in_flight = true;
+            let tx = self.tx.clone();
             let _ = thread::Builder::new().name("forget state".into()).spawn(move || {
-                if wait_confirmed(confirmations) && STATE_GENERATION.load(Ordering::SeqCst) == generation {
-                    write_journal(None);
+                let ok = wait_confirmed(confirmations);
+                if ok {
+                    forget_journal(generation);
                 }
+                let _ = tx.send(Msg::UnparkDone(ok));
             });
             rest
         } else {
             fx
         };
+        let mut problems = Vec::new();
         TILING_ON.store(self.reactor.tiling.enabled, Ordering::Relaxed);
         for effect in fx {
             match effect {
@@ -757,7 +986,8 @@ impl Daemon {
                     let issued = issued.filter(|_| self.timing);
                     self.send(pid, AppCommand::SetFrames { frames, issued, done: None });
                 }
-                Effect::SaveState(journal) => write_journal(journal.as_ref()),
+                Effect::SaveState(Some(journal)) => save_journal(&journal),
+                Effect::SaveState(None) => {} // handled above
                 Effect::SaveHints(store) => write_hints(&store),
                 Effect::MoveMouse { x, y, unless_inside } => display::move_mouse(x, y, unless_inside),
                 Effect::Spawn { args, env } => spawn(&args, &env),
@@ -767,13 +997,7 @@ impl Daemon {
                 Effect::MenuBar(state) => fract_macos::menubar::show(state),
                 Effect::BindingsPaused(paused) => tap::set_paused(paused),
                 Effect::RunCommand(c) => self.queued.push(c),
-                Effect::WakeAfter(after) => {
-                    let sink = self.sink.clone();
-                    let _ = thread::Builder::new().name("wake".into()).spawn(move || {
-                        thread::sleep(after);
-                        sink(Input::Tick);
-                    });
-                }
+                Effect::WakeAfter(after) => self.wake_after(after),
                 Effect::Focus { pid, native_id } => self.send(pid, AppCommand::Focus(native_id)),
                 Effect::RescanAll => {
                     for t in self.threads.values() {
@@ -781,12 +1005,15 @@ impl Daemon {
                     }
                 }
                 Effect::Close { pid, native_id } => self.send(pid, AppCommand::Close(native_id)),
-                Effect::Hotkeys(bindings) => {
-                    if let Err(e) = tap::set_bindings(bindings, &self.hotkeys) {
-                        log!("key bindings are off: {e}");
-                    }
-                }
+                Effect::Hotkeys(bindings) => match tap::set_bindings(bindings, &self.hotkeys) {
+                    Ok(()) => problems.push(None),
+                    Err(e) => problems.push(Some(format!("Key bindings are off: {e}"))),
+                },
             }
+        }
+        for problem in problems {
+            let fx = self.reactor.set_problem("keys", problem);
+            self.apply(fx, None);
         }
     }
 

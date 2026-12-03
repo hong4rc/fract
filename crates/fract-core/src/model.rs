@@ -161,6 +161,9 @@ pub struct Model {
     pub by_native: HashMap<(i32, u32), WindowId>,
     /// The frontmost app, as macOS reports it.
     pub frontmost: Option<i32>,
+    /// Leave window titles out of everything sent to clients
+    /// (`command-line-titles = false`).
+    pub hide_titles: bool,
     next_id: u64,
 }
 
@@ -199,7 +202,7 @@ impl Model {
             pid: w.pid,
             app: self.apps.get(&w.pid).map(|a| a.info.name.clone()).unwrap_or_default(),
             native_id: w.info.native_id,
-            title: w.info.title.clone(),
+            title: if self.hide_titles { String::new() } else { w.info.title.clone() },
             class: w.effective_class(),
             rule: if w.forced.is_some() { "layout-command".into() } else { w.rule.clone() },
             frame: w.info.frame,

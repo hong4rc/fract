@@ -93,10 +93,15 @@ pub fn show(state: Option<MenuState>) {
 }
 
 fn title(state: &MenuState) -> String {
-    if !state.enabled {
-        return "Fract off".into();
-    }
-    if state.mode == "main" { state.workspace.clone() } else { format!("{} · {}", state.workspace, state.mode) }
+    let base = if !state.enabled {
+        "Fract off".to_string()
+    } else if state.mode == "main" {
+        state.workspace.clone()
+    } else {
+        format!("{} · {}", state.workspace, state.mode)
+    };
+    // A problem the owner should look at: the menu lists it.
+    if state.problems.is_empty() { base } else { format!("{base} !") }
 }
 
 fn entry(menu: &NSMenu, target: &MenuTarget, label: &str, command: &str, checked: bool, mtm: MainThreadMarker) {
@@ -121,6 +126,21 @@ fn update(item: &NSStatusItem, target: &MenuTarget, state: &MenuState, mtm: Main
         button.setTitle(&NSString::from_str(&title(state)));
     }
     let menu = NSMenu::new(mtm);
+    for problem in &state.problems {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(&format!("⚠ {problem}")),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        item.setEnabled(false);
+        menu.addItem(&item);
+    }
+    if !state.problems.is_empty() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
     if state.enabled {
         for ws in &state.workspaces {
             let label = match ws.windows {

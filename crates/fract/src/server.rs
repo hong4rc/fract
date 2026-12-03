@@ -90,6 +90,9 @@ fn handle(stream: UnixStream, tx: Sender<Msg>) -> io::Result<()> {
         }
         if subscribe {
             // Stream until the client hangs up; the next failed write ends it.
+            // A client that stops reading (suspended, hung) fails a write
+            // after this long, which drops its queue of events.
+            out.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
             for line in reply_rx {
                 writeln!(out, "{line}")?;
             }

@@ -60,6 +60,8 @@ pub struct MenuState {
     pub workspace: String,
     pub mode: String,
     pub workspaces: Vec<MenuWorkspace>,
+    /// Problems the owner should know about (set by the reactor).
+    pub problems: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,7 +94,30 @@ pub struct SessionHint {
 pub struct HintStore {
     /// The boot the hints were written in (filled in by the daemon).
     pub boot_time: Option<u64>,
+    /// A random value mixed into every title hash, so a hash cannot be
+    /// checked against guessed titles without it. Made once per install.
+    #[serde(default)]
+    pub salt: u64,
     pub hints: Vec<SessionHint>,
+}
+
+impl HintStore {
+    /// The hash of a title with this store's salt.
+    pub fn title_hash(&self, title: &str) -> u64 {
+        title_hash(self.salt, title)
+    }
+
+    /// Makes sure the store has a salt. Hints from a store without one
+    /// cannot be matched any more and are dropped.
+    pub fn ensure_salt(&mut self) {
+        if self.salt == 0 {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(std::process::id().into());
+            self.salt = h.finish().max(1);
+            self.hints.clear();
+        }
+    }
 }
 
 /// How many hints are kept.
@@ -101,10 +126,13 @@ const MAX_HINTS: usize = 300;
 /// How often the hints file is written at most while tiling runs.
 const HINTS_EVERY: Duration = Duration::from_secs(60);
 
-/// A stable 64-bit hash of a title (FNV-1a), so hints match titles without
-/// storing them.
-pub fn title_hash(title: &str) -> u64 {
-    title.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+/// A stable 64-bit hash of a salted title (FNV-1a), so hints match titles
+/// without storing them.
+pub fn title_hash(salt: u64, title: &str) -> u64 {
+    salt.to_le_bytes()
+        .into_iter()
+        .chain(title.bytes())
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// A screen as macOS reports it, in Accessibility coordinates.
@@ -229,6 +257,9 @@ pub struct Tiling {
     pub config: Config,
     /// Left to right; the main monitor is marked.
     pub monitors: Vec<Monitor>,
+    /// The workspace each display showed last, kept while a display is
+    /// unplugged, so it shows the same one when it comes back.
+    last_shown: HashMap<u32, String>,
     pub workspaces: BTreeMap<String, Workspace>,
     /// The workspace each managed window belongs to.
     home: HashMap<WindowId, String>,
@@ -239,6 +270,10 @@ pub struct Tiling {
     /// A focus change Fract asked for (`None`: "no window", after switching to
     /// an empty workspace), and when.
     pending_focus: Option<(Option<WindowId>, Instant)>,
+    /// Fract chose "no window" on purpose (an empty workspace was shown):
+    /// the window macOS kept focused then, now parked. Only a different
+    /// focus is a real change; that one never brings its workspace back.
+    empty_by_choice: Option<Option<WindowId>>,
     /// The window macOS had focused before the input being handled (set by
     /// the reactor), to tell when the focused window closed.
     pub mac_focus_before: Option<WindowId>,
@@ -321,12 +356,14 @@ impl Tiling {
             enabled: false,
             config,
             monitors: Vec::new(),
+            last_shown: HashMap::new(),
             workspaces: BTreeMap::new(),
             home: HashMap::new(),
             focused_workspace: "1".into(),
             previous_workspace: None,
             mode: "main".into(),
             pending_focus: None,
+            empty_by_choice: None,
             mac_focus_before: None,
             deferred_show: None,
             press: None,
@@ -398,7 +435,10 @@ impl Tiling {
     /// monitors one, and leaves the workspaces of unplugged monitors hidden
     /// (their windows park, and come back when the monitor does).
     pub fn set_screens(&mut self, screens: Vec<Screen>) {
-        let old: HashMap<u32, String> = self.monitors.iter().map(|m| (m.screen.id, m.workspace.clone())).collect();
+        for m in &self.monitors {
+            self.last_shown.insert(m.screen.id, m.workspace.clone());
+        }
+        let old = self.last_shown.clone();
         let mut monitors: Vec<Monitor> = screens
             .into_iter()
             .enumerate()
@@ -456,6 +496,9 @@ impl Tiling {
     fn collect_garbage(&mut self) {
         let mut keep: HashSet<String> = self.monitors.iter().map(|m| m.workspace.clone()).collect();
         keep.extend(self.config.persistent_workspaces.iter().cloned());
+        // A minimized window, or one of a hidden app, is in no layout but
+        // still belongs to its workspace.
+        keep.extend(self.home.values().cloned());
         let focused = self.focused_workspace.clone();
         self.workspaces.retain(|name, w| !w.is_empty() || keep.contains(name) || *name == focused);
     }
@@ -471,6 +514,7 @@ impl Tiling {
         self.sticky.clear();
         self.summoned = None;
         self.pending_focus = None;
+        self.empty_by_choice = None;
         self.last_views = None;
         self.mode = "main".into();
         let screens: Vec<Screen> = self.monitors.drain(..).map(|m| m.screen).collect();
@@ -513,6 +557,7 @@ impl Tiling {
     /// Takes every managed window's workspace into the hint store. Returns
     /// true when anything changed.
     fn record_hints(&mut self, model: &Model) -> bool {
+        self.hint_store.ensure_salt();
         let mut changed = false;
         let mut seq = self.hint_store.hints.iter().map(|h| h.seq).max().unwrap_or(0);
         for (id, ws) in &self.home {
@@ -524,7 +569,7 @@ impl Tiling {
             if w.info.title.is_empty() {
                 continue;
             }
-            let hash = title_hash(&w.info.title);
+            let hash = self.hint_store.title_hash(&w.info.title);
             match self.hint_store.hints.iter_mut().find(|h| h.bundle_id == bundle_id && h.title_hash == hash) {
                 Some(h) if h.workspace == *ws => {}
                 Some(h) => {
@@ -606,6 +651,9 @@ impl Tiling {
     /// workspaces. Used when tiling is switched off and when the daemon quits.
     pub fn stop(&mut self, model: &Model, fx: &mut Vec<Effect>) {
         self.save_hints(model, true, fx);
+        // Switched on again in this session: windows go back to the
+        // workspaces they had, not all onto the one shown.
+        self.restore_from = Some(self.journal(model));
         let mut writes: BTreeMap<i32, Vec<(u32, Rect)>> = BTreeMap::new();
         let main = self.monitors.iter().find(|m| m.main).or(self.monitors.first()).map(|m| m.screen.visible);
         // Decided by where each window really is, not by workspace: a window
@@ -615,7 +663,10 @@ impl Tiling {
         for (id, ws) in &self.home {
             let Some(w) = model.windows.get(id) else { continue };
             let Some(f) = w.info.frame else { continue };
-            if w.info.minimized || w.info.fullscreen || self.on_screen(&f) {
+            // A park write the app has not carried out yet counts too: it
+            // would land after this restore otherwise.
+            let parking = self.frames.get(id).is_some_and(|s| !self.on_screen(&s.target));
+            if w.info.minimized || w.info.fullscreen || (self.on_screen(&f) && !parking) {
                 continue;
             }
             let Some(area) = self
@@ -627,12 +678,15 @@ impl Tiling {
             else {
                 continue;
             };
-            let frame = self
-                .saved
-                .get(id)
-                .copied()
-                .filter(|s| self.on_screen(s))
-                .unwrap_or_else(|| centered(&area, f.width, f.height));
+            let frame = if self.on_screen(&f) {
+                f // still where it was: it stays there
+            } else {
+                self.saved
+                    .get(id)
+                    .copied()
+                    .filter(|s| self.on_screen(s))
+                    .unwrap_or_else(|| centered(&area, f.width, f.height))
+            };
             writes.entry(w.pid).or_default().push((w.info.native_id, frame));
         }
         // With no monitor known (displays asleep) nothing can be placed; the
@@ -661,6 +715,7 @@ impl Tiling {
         self.press = None;
         self.pending_drag = None;
         self.pending_focus = None;
+        self.empty_by_choice = None;
         self.waiting_for_title.clear();
         if !keep_state {
             // The daemon deletes the file only once the apps confirm the moves.
@@ -721,7 +776,7 @@ impl Tiling {
             window.forced = Some(class);
         }
         let hinted = || {
-            let key = (bundle.clone()?, title_hash(&title));
+            let key = (bundle.clone()?, self.hint_store.title_hash(&title));
             self.session_hints.get(&key).cloned()
         };
         if target.is_none() && at_start {
@@ -887,9 +942,16 @@ impl Tiling {
             return false;
         }
         self.pending_focus = None;
-        // Whatever has focus now: even a window on a hidden workspace beats
-        // keyboard focus staying on a window no one can see.
-        match model.focused_window() {
+        let focused = model.focused_window();
+        // An empty workspace shown on purpose stays shown while macOS keeps
+        // focus on the window it had (now parked): nothing changed.
+        if self.empty_by_choice == Some(focused) {
+            return false;
+        }
+        self.empty_by_choice = None;
+        // After a close: whatever has focus now. Even a window on a hidden
+        // workspace beats keyboard focus staying on a window no one can see.
+        match focused {
             Some(id) => self.adopt_focus(model, id, fx),
             None => false,
         }
@@ -900,6 +962,17 @@ impl Tiling {
     pub fn follow_focus(&mut self, model: &Model, before: Option<WindowId>, fx: &mut Vec<Effect>) -> bool {
         let reported = model.focused_window();
         let Some(id) = reported.filter(|_| reported != before) else { return false };
+        if let Some(held) = self.empty_by_choice {
+            if held == Some(id) {
+                return false; // still the parked window from before the switch
+            }
+            // The owner picked something (Command-Tab, the Dock, a click):
+            // Fract asked for no change, so this report is not stale.
+            self.empty_by_choice = None;
+            if self.pending_focus.is_some_and(|(wanted, _)| wanted.is_none()) {
+                self.pending_focus = None;
+            }
+        }
         if let Some((wanted, _)) = self.pending_focus {
             if Some(id) != wanted {
                 return false; // a stale report from before the change Fract asked for
@@ -1047,6 +1120,8 @@ impl Tiling {
             }
             self.remember_focus(id);
         }
+        // "No window" on purpose: macOS keeps focus where it was.
+        self.empty_by_choice = if id.is_none() { Some(model.focused_window()) } else { None };
         self.pending_focus = Some((id, now));
     }
 
@@ -1075,6 +1150,8 @@ impl Tiling {
                 true
             }
             (None, None) => {
+                // Nowhere to go: follow macOS once the short wait ends.
+                self.empty_by_choice = None;
                 self.pending_focus = Some((None, now));
                 false
             }
@@ -1372,6 +1449,7 @@ impl Tiling {
                     }
                 })
                 .collect(),
+            problems: Vec::new(),
         }
     }
 
@@ -1452,6 +1530,9 @@ impl Tiling {
             WorkspaceTarget::Prev { wrap } => (false, *wrap),
         };
         let mut names: Vec<&String> = self.workspaces.keys().filter(|n| *n != SCRATCHPAD).collect();
+        if names.is_empty() {
+            return Err("there is no workspace yet".into());
+        }
         names.sort_by(|a, b| name_order(a, b));
         let i = names.iter().position(|n| **n == self.focused_workspace).unwrap_or(0);
         let j = if forward {
@@ -1570,7 +1651,11 @@ impl Tiling {
         if !self.enabled {
             return Err("Fract is not managing windows; turn it on with: fract enable on".into());
         }
-        self.expire_focus(model, now, fx);
+        if self.expire_focus(model, now, fx) {
+            // A workspace came back: its windows are written now, since
+            // several commands below return before laying anything out.
+            self.apply(model, false, fx);
+        }
         // Commands that need no window.
         match command {
             Command::Workspace(target) => {
@@ -1747,7 +1832,7 @@ impl Tiling {
         let mru = self.workspaces.get(&ws_name).map(|w| w.mru.clone()).unwrap_or_default();
         match command {
             Command::Focus(dir) => {
-                let ws = &self.workspaces[&ws_name];
+                let ws = self.workspaces.get(&ws_name).ok_or("the window's workspace is gone")?;
                 let target = if tiled {
                     ws.layout.neighbor(current, *dir, &mru)
                 } else {
@@ -1807,7 +1892,7 @@ impl Tiling {
                 }
             }
             Command::Layout(args) => {
-                let ws = &self.workspaces[&ws_name];
+                let ws = self.workspaces.get(&ws_name).ok_or("the window's workspace is gone")?;
                 let orientation = ws.layout.parent_orientation(current);
                 let layout = ws.layout.parent_layout(current);
                 let holds = |arg: &LayoutArg| match arg {
@@ -1878,7 +1963,8 @@ impl Tiling {
                 return Ok(());
             }
             Command::CloseAllWindowsButCurrent => {
-                for id in self.workspaces[&ws_name].windows() {
+                let ws = self.workspaces.get(&ws_name).ok_or("the window's workspace is gone")?;
+                for id in ws.windows() {
                     if id != current
                         && let Some(w) = model.windows.get(&id)
                     {

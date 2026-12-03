@@ -119,7 +119,12 @@ unsafe extern "C-unwind" fn callback(
         // on unless Fract itself turned it off. A busy lock means bindings
         // are being changed right now; that change sets the tap's state.
         let wanted = BINDINGS.try_lock().map(|b| b.as_ref().is_some_and(|b| !b.is_empty())).unwrap_or(false);
-        if wanted && let Some(port) = NonNull::new(PORT.load(Ordering::Acquire)) {
+        // Without the Accessibility permission a tap can hold up typing:
+        // it stays off then (the daemon stops tiling when it notices).
+        if wanted
+            && crate::is_trusted()
+            && let Some(port) = NonNull::new(PORT.load(Ordering::Acquire))
+        {
             CGEvent::tap_enable(unsafe { port.as_ref() }, true);
         }
         return event.as_ptr();

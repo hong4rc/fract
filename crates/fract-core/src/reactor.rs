@@ -50,6 +50,10 @@ pub enum Input {
     ScreenLocked(bool),
     /// A wake-up asked for with `Effect::WakeAfter` is due.
     Tick,
+    /// Whether Fract still has the Accessibility permission (checked while
+    /// tiling is on). Without it nothing can be moved and the key listener
+    /// could hold up typing, so tiling stops.
+    Trusted(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +115,9 @@ pub struct Reactor {
     bindings_paused: bool,
     /// The menu bar state last sent (`None` until the first).
     last_menu: Option<Option<crate::tiling::MenuState>>,
+    /// Things the owner should know that would otherwise reach only the log
+    /// (a broken config, no key bindings, an automatic stop), by kind.
+    problems: std::collections::BTreeMap<&'static str, String>,
 }
 
 /// While the screen is locked, macOS answers every app's window list with
@@ -134,6 +141,7 @@ impl Reactor {
             other_manager: None,
             bindings_paused: false,
             last_menu: None,
+            problems: Default::default(),
         }
     }
 
@@ -154,6 +162,11 @@ impl Reactor {
         let was_locked = self.locked();
         match input {
             Input::ScreenLocked(locked) => self.lock_announced = locked,
+            Input::Screens(screens) if screens.is_empty() && !self.tiling.monitors.is_empty() => {
+                // Displays asleep: nothing to place windows on, and each
+                // display should keep its workspace for when it wakes.
+                fx.push(Effect::Log("no display reported; keeping the monitors as they were".into()));
+            }
             Input::Screens(screens) => {
                 let known: Vec<&Screen> = self.tiling.monitors.iter().map(|m| &m.screen).collect();
                 if known != screens.iter().collect::<Vec<_>>() {
@@ -163,6 +176,21 @@ impl Reactor {
             }
             Input::OtherManager(name) => self.other_manager = name,
             Input::Tick => {}
+            Input::Trusted(true) => {
+                self.problems.remove("access");
+            }
+            Input::Trusted(false) => {
+                self.problems.insert(
+                    "access",
+                    "The Accessibility permission for Fract was switched off; switch it on, then pick Manage windows"
+                        .into(),
+                );
+                if self.tiling.enabled {
+                    // Parked windows cannot be moved back without the
+                    // permission; the state file keeps them for later.
+                    self.set_enabled(false, "the Accessibility permission was switched off", &mut fx);
+                }
+            }
             Input::MouseDown => {
                 if self.tiling.enabled {
                     self.tiling.now = now;
@@ -206,6 +234,13 @@ impl Reactor {
             }
             Input::Snapshot { pid, result: Err(ScanError::Other(e)) } => {
                 fx.push(Effect::Log(format!("scan of pid {pid} failed: {e}")));
+                // A first scan that fails must not hold up the start, which
+                // waits until no app is still being scanned.
+                if let Some(app) = self.model.apps.get_mut(&pid)
+                    && app.state == AppState::Scanning
+                {
+                    app.state = AppState::Unresponsive;
+                }
             }
         }
         let focus_after = (self.model.focused_window(), self.model.frontmost);
@@ -228,6 +263,7 @@ impl Reactor {
             && let Some(name) = self.other_manager.clone()
         {
             self.set_enabled(false, &format!("{name} is running"), &mut fx);
+            self.problems.insert("stopped", format!("Stopped managing windows: {name} is running"));
         }
         self.tiling.now = now;
         if self.tiling.enabled {
@@ -276,9 +312,34 @@ impl Reactor {
         self.tiling.callbacks.clear();
     }
 
+    /// Records a problem of this kind (`None`: it is solved) and shows it in
+    /// the menu bar and in `fract ping`.
+    pub fn set_problem(&mut self, kind: &'static str, problem: Option<String>) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        match problem {
+            Some(p) => {
+                if self.problems.get(kind) != Some(&p) {
+                    fx.push(Effect::Log(p.clone()));
+                    self.problems.insert(kind, p);
+                }
+            }
+            None => {
+                self.problems.remove(kind);
+            }
+        }
+        self.update_menu(&mut fx);
+        fx
+    }
+
+    pub fn problems(&self) -> Vec<String> {
+        self.problems.values().cloned().collect()
+    }
+
     /// Sends the menu bar its new state when it changed.
     fn update_menu(&mut self, fx: &mut Vec<Effect>) {
-        let state = self.tiling.config.menu_bar.then(|| self.tiling.menu_state());
+        let problems = self.problems();
+        let state =
+            self.tiling.config.menu_bar.then(|| crate::tiling::MenuState { problems, ..self.tiling.menu_state() });
         if self.last_menu.as_ref() != Some(&state) {
             self.last_menu = Some(state.clone());
             fx.push(Effect::MenuBar(state));
@@ -321,10 +382,20 @@ impl Reactor {
             if w.effective_class() == Class::Ignore || w.info.minimized || w.info.fullscreen {
                 continue;
             }
-            if !explicit && !parked.contains(&(w.pid, w.info.native_id)) {
-                continue;
+            if self.tiling.only_pids.as_ref().is_some_and(|p| !p.contains(&w.pid)) {
+                continue; // test mode: only the test windows
             }
             let Some(f) = w.info.frame else { continue };
+            // Exactly where Fract parks windows: left by a run that ended
+            // without bringing them back (a logout, a restart of the Mac).
+            let at_park_position = monitors.iter().any(|m| {
+                let v = m.screen.visible;
+                let near = |a: f64, b: f64| (a - b).abs() <= 2.0;
+                near(f.y, v.bottom() - 1.0) && (near(f.x, v.right() - 1.0) || near(f.right(), v.x + 1.0))
+            });
+            if !explicit && !at_park_position && !parked.contains(&(w.pid, w.info.native_id)) {
+                continue;
+            }
             let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
             let on_screen = monitors.iter().any(|m| {
                 let r = m.screen.frame;
@@ -404,6 +475,7 @@ impl Reactor {
     /// Uses a new config: gaps take effect at once, bindings when listening.
     pub fn set_config(&mut self, config: Config) -> Vec<Effect> {
         let mut fx = Vec::new();
+        self.model.hide_titles = !config.command_line_titles;
         self.tiling.config = config;
         if !self.tiling.config.modes.contains_key(&self.tiling.mode) {
             self.tiling.mode = "main".into();
@@ -421,6 +493,7 @@ impl Reactor {
             return;
         }
         if on {
+            self.problems.remove("stopped");
             self.tiling.start(&mut self.model, fx);
         } else {
             self.tiling.stop(&self.model, fx);
@@ -458,6 +531,7 @@ impl Reactor {
                 "protocol": crate::ipc::PROTOCOL_VERSION,
                 "enabled": self.tiling.enabled,
                 "other-window-manager": self.other_manager(),
+                "problems": self.problems(),
             })),
             Request::ListApps => ok_line(self.model.app_views()),
             Request::ListWindows => {
@@ -1152,12 +1226,19 @@ mod tests {
         assert_eq!(writes(&fx), vec![(11, Rect::new(300.0, 0.0, 600.0, 800.0))]);
         assert!(fx.contains(&Effect::SaveState(None)));
 
-        // A window off screen that Fract never parked (another manager's, or
-        // the file is about other windows) is left alone...
+        // A window off screen that Fract never parked (the file is about
+        // other windows) is left alone...
         let mut stranger = started();
         stranger.handle(Input::Screens(vec![screen(1, SCREEN)]));
-        snap_frames(&mut stranger, &[(10, SCREEN), (21, parked(600.0, 800.0))], 10);
+        let elsewhere = Rect::new(SCREEN.right() + 300.0, 100.0, 600.0, 800.0);
+        snap_frames(&mut stranger, &[(10, SCREEN), (21, elsewhere)], 10);
         assert!(writes(&stranger.recover(Some(&journal), false)).is_empty());
+        // ...unless it sits exactly where Fract parks windows: a logout or a
+        // restart of the Mac ended a run without bringing it back.
+        let mut after_logout = started();
+        after_logout.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        snap_frames(&mut after_logout, &[(10, SCREEN), (21, parked(600.0, 800.0))], 10);
+        assert_eq!(writes(&after_logout.recover(None, false)).len(), 1);
         // ...unless the owner asks with fract recover.
         assert_eq!(writes(&stranger.recover(None, true)).len(), 1);
         // And nothing moves at all while another window manager runs.
@@ -1384,9 +1465,7 @@ mod tests {
         };
         let text = serde_json::to_string(store).unwrap();
         assert!(!text.contains("window 11"), "no titles in the file: {text}");
-        assert!(
-            store.hints.iter().any(|h| h.title_hash == crate::tiling::title_hash("window 11") && h.workspace == "4")
-        );
+        assert!(store.hints.iter().any(|h| h.title_hash == store.title_hash("window 11") && h.workspace == "4"));
         // After a reboot (other process ids): the hints place the windows.
         let mut fresh = started();
         fresh.handle(Input::Screens(vec![screen(1, SCREEN)]));
@@ -1636,5 +1715,113 @@ mod tests {
         assert_eq!(v["data"][0]["native-id"], 10);
         assert_eq!(v["data"][0]["class"], "tile");
         assert!(r.answer(&Request::Subscribe).is_none());
+    }
+
+    #[test]
+    fn an_empty_workspace_shown_on_purpose_stays_shown() {
+        let mut r = tiling();
+        let t = |ms| Instant::now() + std::time::Duration::from_millis(ms);
+        r.run_at(&crate::command::parse("workspace 5").unwrap(), t(100)).0.unwrap();
+        assert_eq!(r.tiling.focused_workspace, "5");
+        let away = parked(600.0, 800.0);
+        // macOS keeps focus on window 11, now parked. Later inputs (a click,
+        // a snapshot, any command) leave workspace 5 shown.
+        let fx = r.handle_at(Input::MouseDown, t(1200));
+        assert!(writes(&fx).is_empty(), "{fx:?}");
+        snap_at(&mut r, &[(11, away), (10, away)], 11, false, t(1300));
+        r.run_at(&crate::command::parse("mode main").unwrap(), t(1400)).0.unwrap();
+        assert_eq!(r.tiling.focused_workspace, "5");
+        // A real change (Command-Tab to window 10) still shows its workspace.
+        snap_at(&mut r, &[(11, away), (10, away)], 10, false, t(1500));
+        r.handle_at(Input::Tick, t(1700));
+        assert_eq!(r.tiling.focused_workspace, "1");
+    }
+
+    #[test]
+    fn switching_off_brings_back_a_window_whose_park_write_is_still_queued() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 2");
+        // The app has not carried out the park yet: it still reports 11 on screen.
+        let (_, fx) = r.run(&Command::Enable(crate::command::Toggle::Off));
+        assert!(writes(&fx).contains(&(11, Rect::new(50.0, 100.0, 300.0, 300.0))), "{fx:?}");
+    }
+
+    #[test]
+    fn switching_tiling_off_and_on_keeps_each_window_on_its_workspace() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 2");
+        r.run(&Command::Enable(crate::command::Toggle::Off)).0.unwrap();
+        r.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
+        assert_eq!(r.tiling.workspace_of(WindowId(2)), Some("2"));
+        assert_eq!(r.tiling.workspace_of(WindowId(1)), Some("1"));
+    }
+
+    #[test]
+    fn a_display_keeps_its_workspace_while_asleep_or_unplugged() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 2");
+        cmd(&mut r, "workspace 2");
+        // Displays asleep: no screen reported; nothing changes.
+        r.handle(Input::Screens(Vec::new()));
+        assert_eq!(r.tiling.monitors.len(), 1);
+        assert_eq!(r.tiling.monitors[0].workspace, "2");
+        // Unplugged for another display, then back: it shows workspace 2 again.
+        r.handle(Input::Screens(vec![screen(2, SCREEN)]));
+        r.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        assert_eq!(r.tiling.monitors[0].workspace, "2");
+    }
+
+    #[test]
+    fn a_window_command_on_a_minimized_window_never_crashes() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 3");
+        let minimized = WindowInfo { minimized: true, frame: Some(parked(300.0, 300.0)), ..win(11) };
+        r.handle(Input::Snapshot {
+            pid: 1,
+            result: Ok(AppSnapshot {
+                windows: vec![WindowInfo { frame: Some(SCREEN), ..win(10) }, minimized],
+                focused: Some(10),
+                ..Default::default()
+            }),
+        });
+        assert!(r.tiling.workspaces.contains_key("3"), "its workspace stays while it is minimized");
+        for line in ["layout tiling", "focus left", "close-all-windows-but-current"] {
+            let _ = r.run_on(&crate::command::parse(line).unwrap(), Instant::now(), Some(WindowId(2)));
+        }
+    }
+
+    #[test]
+    fn next_workspace_with_no_workspace_at_all_is_an_error() {
+        let mut r = started();
+        r.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
+        r.tiling.workspaces.clear();
+        assert!(r.run(&crate::command::parse("workspace next --wrap-around").unwrap()).0.is_err());
+    }
+
+    #[test]
+    fn losing_the_accessibility_permission_stops_tiling_and_says_so() {
+        let mut r = tiling();
+        let fx = r.handle(Input::Trusted(false));
+        assert!(!r.tiling.enabled);
+        assert!(!r.problems().is_empty());
+        assert!(fx.iter().any(|e| matches!(e, Effect::MenuBar(Some(m)) if !m.problems.is_empty())), "{fx:?}");
+        r.handle(Input::Trusted(true));
+        assert!(r.problems().is_empty());
+    }
+
+    #[test]
+    fn an_app_whose_first_scan_fails_does_not_hold_up_the_start() {
+        let mut r = started();
+        r.handle(Input::Snapshot { pid: 1, result: Err(ScanError::Other("no windows attribute".into())) });
+        assert_ne!(r.model.apps[&1].state, AppState::Scanning);
+    }
+
+    #[test]
+    fn titles_can_be_kept_from_clients() {
+        let mut r = tiling();
+        let config = Config::parse("config-version = 1\ncommand-line-titles = false\n").unwrap();
+        r.set_config(config);
+        let line = r.answer(&Request::ListWindows).unwrap();
+        assert!(!line.contains("window 1"), "{line}");
     }
 }
