@@ -12,8 +12,8 @@ configs, so an AeroSpace user can switch without rewriting anything.
   leaves a window hidden: the next start brings it back.
 - **Rules that wait for the title.** Browsers name a new window "Untitled" and set the real title later; Fract waits
   up to 1.5 seconds, so a rule such as "sign-in popups float" works without a helper script.
-- **Light.** A plain text menu bar item, and one private macOS function (to name a window), where AeroSpace uses
-  several.
+- **Light.** A plain text menu bar item that changes only when the workspace does, and a single private macOS
+  function (the one AeroSpace also uses, to name a window).
 - Also: sticky windows, a scratchpad, per-app key binding exclusion, left and right modifier keys, and mouse resizing
   and swapping of tiles.
 
