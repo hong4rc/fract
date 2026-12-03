@@ -20,7 +20,9 @@ exec-from-command-line = false
 command-line-titles = true
 
 # How binding names map to keys: "qwerty" (US key positions) or "colemak"
-# (letters as typed on Colemak, like AeroSpace's colemak preset).
+# (letters as typed on Colemak, like AeroSpace's colemak preset). With
+# "colemak" and no [mode] tables of your own, the direction keys below are
+# h n e i instead of h j k l: the same places on the keyboard.
 key-mapping.preset = "qwerty"
 
 # "tiles" or "accordion"; orientation "auto" is horizontal on a wide screen.
@@ -69,6 +71,9 @@ alt-shift-8 = "move-node-to-workspace 8"
 alt-shift-9 = "move-node-to-workspace 9"
 alt-tab = "workspace-back-and-forth"
 alt-shift-tab = "move-workspace-to-monitor --wrap-around next"
+# With more than one monitor: focus the next one, or send the window there.
+alt-period = "focus-monitor --wrap-around next"
+alt-shift-period = "move-node-to-monitor --wrap-around next"
 alt-shift-space = "layout floating tiling"
 alt-shift-semicolon = "mode service"
 

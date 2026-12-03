@@ -327,7 +327,7 @@ fn print_workspaces(tree: &Value, args: &[String], json: bool) {
         } else {
             " "
         };
-        println!("{mark} {:<12} {count} windows", w.name);
+        println!("{mark} {:<12} {count} {}", w.name, if count == 1 { "window" } else { "windows" });
     }
 }
 

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::classify::Class;
 use crate::command::{Command, LayoutArg, MonitorTarget, MouseTarget, Volume, WorkspaceTarget};
-use crate::config::{Config, MonitorPattern};
+use crate::config::{Config, MonitorPattern, WindowRule};
 use crate::ipc::{Event, MonitorView, WorkspaceView};
 use crate::layout::{Amount, ContainerLayout, Dimension, Direction, Layout, Orientation, SavedNode};
 use crate::model::{Model, Rect, Window, WindowId};
@@ -99,6 +99,12 @@ pub struct HintStore {
     #[serde(default)]
     pub salt: u64,
     pub hints: Vec<SessionHint>,
+    /// The whole layout when tiling last stopped, by process id and window
+    /// number (no titles). A start in the same boot (after a quit or an
+    /// upgrade of Fract) rebuilds it exactly; titles change too often to
+    /// find every window by them.
+    #[serde(default)]
+    pub layout: Option<Journal>,
 }
 
 impl HintStore {
@@ -291,6 +297,9 @@ pub struct Tiling {
     frames: HashMap<WindowId, FrameState>,
     /// Where floating windows were before they were parked.
     saved: HashMap<WindowId, Rect>,
+    /// Where each window was when Fract took it over: a window hidden on
+    /// another workspace goes back there when tiling stops.
+    before: HashMap<WindowId, Rect>,
     sticky: HashSet<WindowId>,
     /// The scratchpad window currently shown, if any.
     summoned: Option<WindowId>,
@@ -332,6 +341,34 @@ pub fn name_order(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// What the window rules say about a window: float or tile, and a workspace.
+fn rule_outcome(
+    rules: &[WindowRule],
+    bundle: Option<&str>,
+    name: &str,
+    title: &str,
+    has_other: bool,
+) -> (Option<Class>, Option<String>) {
+    let (mut class, mut workspace) = (None, None);
+    for rule in rules {
+        if !rule.matches(bundle, name, title, has_other) {
+            continue;
+        }
+        for c in &rule.run {
+            match c {
+                Command::Layout(args) if args.contains(&LayoutArg::Floating) => class = Some(Class::Float),
+                Command::Layout(_) => class = Some(Class::Tile),
+                Command::MoveNodeToWorkspace { target: WorkspaceTarget::Name(n), .. } => workspace = Some(n.clone()),
+                _ => {}
+            }
+        }
+        if !rule.check_further {
+            break;
+        }
+    }
+    (class, workspace)
+}
+
 fn center(r: &Rect) -> (f64, f64) {
     (r.x + r.width / 2.0, r.y + r.height / 2.0)
 }
@@ -371,6 +408,7 @@ impl Tiling {
             closed_focus: None,
             frames: HashMap::new(),
             saved: HashMap::new(),
+            before: HashMap::new(),
             sticky: HashSet::new(),
             summoned: None,
             starting: false,
@@ -511,6 +549,7 @@ impl Tiling {
         self.home.clear();
         self.frames.clear();
         self.saved.clear();
+        self.before.clear();
         self.sticky.clear();
         self.summoned = None;
         self.pending_focus = None;
@@ -523,6 +562,15 @@ impl Tiling {
         // ...unless the state file says otherwise.
         if let Some(journal) = self.restore_from.take() {
             self.restore(model, &journal);
+            // Windows put back on their workspaces are still where the user
+            // left them while tiling was off.
+            for id in self.home.keys() {
+                if let Some(f) = model.windows.get(id).and_then(|w| w.info.frame)
+                    && self.on_screen(&f)
+                {
+                    self.before.insert(*id, f);
+                }
+            }
         }
         for ws in self.config.persistent_workspaces.clone() {
             self.workspace_mut(&ws);
@@ -545,9 +593,14 @@ impl Tiling {
         fx.push(self.hotkeys());
     }
 
-    /// After a restart of the Mac: the next start puts windows on the
-    /// workspaces the hints remember.
-    pub fn use_hints_at_next_start(&mut self) {
+    /// The next start puts windows on the workspaces the hints remember. In
+    /// the same boot, the saved layout comes back whole: process ids and
+    /// window numbers still name the same windows.
+    pub fn use_hints_at_next_start(&mut self, same_boot: bool) {
+        let layout = self.hint_store.layout.take();
+        if same_boot && self.restore_from.is_none() {
+            self.restore_from = layout;
+        }
         let mut hints: Vec<&SessionHint> = self.hint_store.hints.iter().collect();
         hints.sort_by_key(|h| h.seq); // the most recent wins
         self.session_hints =
@@ -650,10 +703,15 @@ impl Tiling {
     /// Brings every parked window back onto a monitor, then forgets all
     /// workspaces. Used when tiling is switched off and when the daemon quits.
     pub fn stop(&mut self, model: &Model, fx: &mut Vec<Effect>) {
-        self.save_hints(model, true, fx);
-        // Switched on again in this session: windows go back to the
-        // workspaces they had, not all onto the one shown.
-        self.restore_from = Some(self.journal(model));
+        // Switched on again in this session, or after Fract restarts:
+        // windows go back to the workspaces they had, not all onto the one
+        // shown.
+        let journal = self.journal(model);
+        self.record_hints(model);
+        self.hint_store.layout = Some(journal.clone());
+        self.hints_saved_at = Some(self.now);
+        fx.push(Effect::SaveHints(self.hint_store.clone()));
+        self.restore_from = Some(journal);
         let mut writes: BTreeMap<i32, Vec<(u32, Rect)>> = BTreeMap::new();
         let main = self.monitors.iter().find(|m| m.main).or(self.monitors.first()).map(|m| m.screen.visible);
         // Decided by where each window really is, not by workspace: a window
@@ -681,10 +739,13 @@ impl Tiling {
             let frame = if self.on_screen(&f) {
                 f // still where it was: it stays there
             } else {
-                self.saved
-                    .get(id)
+                // Where it was before it was parked (floating) or before
+                // Fract took it over, else the middle of its monitor.
+                [self.saved.get(id), self.before.get(id)]
+                    .into_iter()
+                    .flatten()
                     .copied()
-                    .filter(|s| self.on_screen(s))
+                    .find(|s| self.on_screen(s))
                     .unwrap_or_else(|| centered(&area, f.width, f.height))
             };
             writes.entry(w.pid).or_default().push((w.info.native_id, frame));
@@ -703,6 +764,7 @@ impl Tiling {
         self.home.clear();
         self.frames.clear();
         self.saved.clear();
+        self.before.clear();
         self.sticky.clear();
         self.summoned = None;
         self.mode = "main".into();
@@ -750,26 +812,9 @@ impl Tiling {
             (app.and_then(|a| a.info.bundle_id.clone()), app.map(|a| a.info.name.clone()).unwrap_or_default());
         let title = w.info.title.clone();
         let frame = w.info.frame;
-        let mut target = None;
-        let mut forced = None;
         let pid = w.pid;
         let has_other = self.home.keys().any(|other| model.windows.get(other).is_some_and(|o| o.pid == pid));
-        for rule in &self.config.rules {
-            if !rule.matches(bundle.as_deref(), &name, &title, has_other) {
-                continue;
-            }
-            for c in &rule.run {
-                match c {
-                    Command::Layout(args) if args.contains(&LayoutArg::Floating) => forced = Some(Class::Float),
-                    Command::Layout(_) => forced = Some(Class::Tile),
-                    Command::MoveNodeToWorkspace { target: WorkspaceTarget::Name(n), .. } => target = Some(n.clone()),
-                    _ => {}
-                }
-            }
-            if !rule.check_further {
-                break;
-            }
-        }
+        let (forced, mut target) = rule_outcome(&self.config.rules, bundle.as_deref(), &name, &title, has_other);
         if let Some(class) = forced
             && let Some(window) = model.windows.get_mut(&id)
         {
@@ -790,6 +835,39 @@ impl Tiling {
                 _ => self.focused_workspace.clone(),
             }
         })
+    }
+
+    /// Applies changed window rules to the windows already managed: a window
+    /// whose float-or-tile outcome differs between `old` and the current
+    /// rules takes the new one. Windows the rules treat the same keep their
+    /// class, including one floated or tiled by hand, and no window changes
+    /// workspace. Returns true when a window changed.
+    pub fn reclassify(&mut self, model: &mut Model, old: &[WindowRule]) -> bool {
+        let mut ids: Vec<WindowId> = self.home.keys().copied().collect();
+        // Window ids grow in the order windows appear, so "other windows"
+        // means the app's older ones, as when the window first appeared.
+        ids.sort();
+        let mut changed = false;
+        for (i, id) in ids.iter().enumerate() {
+            let Some(w) = model.windows.get(id) else { continue };
+            let app = model.apps.get(&w.pid);
+            let bundle = app.and_then(|a| a.info.bundle_id.clone());
+            let name = app.map(|a| a.info.name.clone()).unwrap_or_default();
+            let has_other = ids[..i].iter().any(|o| model.windows.get(o).is_some_and(|o| o.pid == w.pid));
+            let title = w.info.title.clone();
+            let before = rule_outcome(old, bundle.as_deref(), &name, &title, has_other).0;
+            let now = rule_outcome(&self.config.rules, bundle.as_deref(), &name, &title, has_other).0;
+            if before != now
+                && let Some(w) = model.windows.get_mut(id)
+            {
+                w.forced = now;
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync(model);
+        }
+        changed
     }
 
     /// Brings workspaces in line with the model: new windows get a workspace,
@@ -822,6 +900,7 @@ impl Tiling {
                 w.forget(id);
             }
             self.saved.remove(&id);
+            self.before.remove(&id);
             self.sticky.remove(&id);
             self.frames.remove(&id);
             if self.summoned == Some(id) {
@@ -843,6 +922,11 @@ impl Tiling {
         }
         for id in new {
             self.waiting_for_title.remove(&id);
+            if let Some(f) = model.windows[&id].info.frame
+                && self.on_screen(&f)
+            {
+                self.before.insert(id, f);
+            }
             let ws = self.place_new(model, id, at_start);
             self.home.insert(id, ws.clone());
             self.workspace_mut(&ws);

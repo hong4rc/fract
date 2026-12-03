@@ -476,11 +476,12 @@ impl Reactor {
     pub fn set_config(&mut self, config: Config) -> Vec<Effect> {
         let mut fx = Vec::new();
         self.model.hide_titles = !config.command_line_titles;
-        self.tiling.config = config;
+        let old_rules = std::mem::replace(&mut self.tiling.config, config).rules;
         if !self.tiling.config.modes.contains_key(&self.tiling.mode) {
             self.tiling.mode = "main".into();
         }
         if self.tiling.enabled {
+            self.tiling.reclassify(&mut self.model, &old_rules);
             fx.push(self.tiling.hotkeys());
             self.tiling.apply(&self.model, false, &mut fx);
         }
@@ -1254,7 +1255,8 @@ mod tests {
         cmd(&mut r, "move-node-to-workspace 2");
         snap_frames(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10);
         let (_, fx) = r.run(&Command::Enable(crate::command::Toggle::Off));
-        assert_eq!(writes(&fx), vec![(11, Rect::new(300.0, 0.0, 600.0, 800.0))]);
+        // Where it was when tiling started, not the middle of the screen.
+        assert_eq!(writes(&fx), vec![(11, Rect::new(50.0, 100.0, 300.0, 300.0))]);
         assert!(fx.contains(&Effect::SaveState(None)));
     }
 
@@ -1278,7 +1280,7 @@ mod tests {
         // Command-H on the app while window 11 is parked.
         snap_at(&mut r, &[(10, SCREEN), (11, parked(600.0, 800.0))], 10, true, later);
         let (_, fx) = r.run_at(&Command::Enable(crate::command::Toggle::Off), later);
-        assert_eq!(writes(&fx), vec![(11, Rect::new(300.0, 0.0, 600.0, 800.0))]);
+        assert_eq!(writes(&fx), vec![(11, Rect::new(50.0, 100.0, 300.0, 300.0))]);
     }
 
     #[test]
@@ -1471,14 +1473,43 @@ mod tests {
         fresh.handle(Input::Screens(vec![screen(1, SCREEN)]));
         snap_frames(&mut fresh, &[(10, SCREEN), (11, SCREEN)], 10);
         fresh.tiling.hint_store = store.clone();
-        fresh.tiling.use_hints_at_next_start();
+        fresh.tiling.use_hints_at_next_start(false);
         fresh.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
         assert_eq!(fresh.tiling.workspace_of(WindowId(2)), Some("4"));
         // Hints merge: an app quitting does not erase them.
         fresh.handle(Input::AppTerminated(1));
-        let (_, fx) = fresh.run(&Command::Enable(crate::command::Toggle::Off));
-        assert!(fx.iter().all(|e| !matches!(e, Effect::SaveHints(_))), "nothing new to save");
+        fresh.run(&Command::Enable(crate::command::Toggle::Off)).0.unwrap();
         assert_eq!(fresh.tiling.hint_store.hints.len(), store.hints.len());
+    }
+
+    #[test]
+    fn a_restart_of_fract_alone_rebuilds_the_layout_even_when_titles_changed() {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace 4");
+        // The daemon quits: tiling stops and the hints file keeps the layout.
+        let (_, fx) = r.run(&Command::Enable(crate::command::Toggle::Off));
+        let Some(Effect::SaveHints(store)) = fx.iter().find(|e| matches!(e, Effect::SaveHints(_))) else {
+            panic!("{fx:?}")
+        };
+        assert!(store.layout.is_some());
+        // The next daemon, same boot: same process ids, but the titles changed.
+        let mut fresh = started();
+        fresh.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        let retitled = |n| WindowInfo { title: format!("renamed {n}"), frame: Some(SCREEN), ..win(n) };
+        fresh.handle(Input::Snapshot {
+            pid: 1,
+            result: Ok(AppSnapshot {
+                windows: vec![retitled(10), retitled(11)],
+                focused: Some(10),
+                ..Default::default()
+            }),
+        });
+        fresh.tiling.hint_store = store.clone();
+        fresh.tiling.use_hints_at_next_start(true);
+        fresh.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
+        let moved = fresh.model.by_native[&(1, 11)];
+        assert_eq!(fresh.tiling.workspace_of(moved), Some("4"));
+        assert!(fresh.tiling.hint_store.layout.is_none(), "used once");
     }
 
     #[test]
@@ -1586,6 +1617,32 @@ mod tests {
         assert_eq!(r.tiling.workspace_of(id), Some("5"));
         assert_eq!(r.model.windows[&id].effective_class(), Class::Float);
         assert_eq!(tiled(&r).len(), 2);
+    }
+
+    #[test]
+    fn a_reloaded_rule_reaches_windows_already_open() {
+        let mut r = tiling();
+        let left = Rect::new(0.0, 0.0, 600.0, 800.0);
+        let right = Rect::new(600.0, 0.0, 600.0, 800.0);
+        snap_frames(&mut r, &[(11, left), (10, right), (12, Rect::new(100.0, 100.0, 300.0, 200.0))], 11);
+        let (floated_by_hand, ruled) = (r.model.by_native[&(1, 10)], r.model.by_native[&(1, 12)]);
+        assert_eq!(tiled(&r).len(), 3);
+        r.model.windows.get_mut(&floated_by_hand).unwrap().forced = Some(Class::Float);
+        r.tiling.sync(&mut r.model);
+
+        let float_12 =
+            "[[on-window-detected]]\nif.window-title-regex-substring = 'window 12'\nrun = 'layout floating'\n";
+        r.set_config(Config::parse(float_12).unwrap());
+        assert_eq!(r.model.windows[&ruled].effective_class(), Class::Float);
+        assert_eq!(r.model.windows[&floated_by_hand].effective_class(), Class::Float, "a hand-floated window stays");
+        assert_eq!(tiled(&r).len(), 1);
+
+        // Reloading the same rules changes nothing; dropping the rule tiles it again.
+        r.set_config(Config::parse(float_12).unwrap());
+        assert_eq!(r.model.windows[&ruled].effective_class(), Class::Float);
+        r.set_config(Config::parse("config-version = 1\n").unwrap());
+        assert_eq!(r.model.windows[&ruled].effective_class(), Class::Tile);
+        assert_eq!(r.tiling.workspace_of(ruled), Some("1"), "no window changes workspace");
     }
 
     #[test]

@@ -268,13 +268,7 @@ pub fn doctor() -> i32 {
 /// `fract import-aerospace [file]`: prints a Fract config made from an
 /// AeroSpace config, with notes on what was left out.
 pub fn import(args: &[String]) -> i32 {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let candidates: Vec<PathBuf> = match args.first() {
-        Some(p) => vec![PathBuf::from(p)],
-        None => vec![home.join(".aerospace.toml"), home.join(".config/aerospace/aerospace.toml")],
-    };
-    let Some((path, text)) = candidates.iter().find_map(|p| std::fs::read_to_string(p).ok().map(|t| (p.clone(), t)))
-    else {
+    let Some((path, text)) = aerospace_config(args.first().map(PathBuf::from)) else {
         eprintln!("fract: no AeroSpace config found; give its path: fract import-aerospace <file>");
         return 1;
     };
@@ -292,6 +286,47 @@ pub fn import(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// The AeroSpace config: `given`, else the places AeroSpace reads.
+fn aerospace_config(given: Option<PathBuf>) -> Option<(PathBuf, String)> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let candidates = match given {
+        Some(p) => vec![p],
+        None => vec![home.join(".aerospace.toml"), home.join(".config/aerospace/aerospace.toml")],
+    };
+    candidates.into_iter().find_map(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)))
+}
+
+/// On the first start, with no Fract config yet, writes one converted from
+/// the AeroSpace config, so an AeroSpace user's keys and rules work at once.
+/// What the importer left out goes into the file as comments. Returns a line
+/// for the log, or `None` when there was nothing to do.
+pub fn first_run_import(target: &std::path::Path) -> Option<String> {
+    if target.exists() {
+        return None;
+    }
+    let (path, text) = aerospace_config(None)?;
+    let (out, notes) = match import_aerospace(&text) {
+        Ok(converted) => converted,
+        Err(e) => return Some(format!("AeroSpace config {} not imported: {e}", path.display())),
+    };
+    let mut file = format!(
+        "# Converted from {} on Fract's first start; edit freely.\n\
+         # Settings left out keep Fract's built-in values.\n",
+        path.display()
+    );
+    for note in &notes {
+        file.push_str(&format!("# Left out: {note}\n"));
+    }
+    file.push_str(&out);
+    if let Some(dir) = target.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    Some(match std::fs::write(target, file) {
+        Ok(()) => format!("imported the AeroSpace config {} into {}", path.display(), target.display()),
+        Err(e) => format!("could not write {}: {e}", target.display()),
+    })
 }
 
 /// `fract recover`: brings back every window left off screen. Asks the

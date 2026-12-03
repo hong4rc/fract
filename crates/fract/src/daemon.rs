@@ -125,6 +125,13 @@ pub fn run(args: &[String]) -> i32 {
     };
     fract_macos::log::init(&paths::log());
     log!("fract {} daemon starting (pid {})", env!("CARGO_PKG_VERSION"), std::process::id());
+    // A test daemon (own socket or config) never writes the real config.
+    if opts.config == paths::config()
+        && std::env::var_os("FRACT_SOCKET").is_none()
+        && let Some(line) = crate::tools::first_run_import(&opts.config)
+    {
+        log!("{line}");
+    }
     // Quit signals are taken by one thread (below), so a quit can first
     // bring every parked window back. Blocked before any thread starts, so
     // every thread inherits the mask.
@@ -294,8 +301,9 @@ fn boot_time() -> Option<u64> {
     ok.then_some(tv.tv_sec as u64)
 }
 
-/// Reads the hints file into the reactor; after a restart of the Mac, the
-/// next start of tiling puts windows on the workspaces they remember.
+/// Reads the hints file into the reactor: the next start of tiling puts
+/// windows on the workspaces they remember, after a restart of the Mac or of
+/// Fract alone (a quit, an upgrade).
 fn load_hints(reactor: &mut Reactor) {
     let Ok(text) = std::fs::read_to_string(paths::hints()) else { return };
     match serde_json::from_str::<fract_core::tiling::HintStore>(&text) {
@@ -303,11 +311,10 @@ fn load_hints(reactor: &mut Reactor) {
             let rebooted = store.boot_time.is_some() && store.boot_time != boot_time();
             reactor.tiling.hint_store = store;
             if rebooted {
-                log!(
-                    "the Mac restarted since the hints were saved; windows go back to their workspaces when tiling starts"
-                );
-                reactor.tiling.use_hints_at_next_start();
+                log!("the Mac restarted since the hints were saved");
             }
+            log!("windows go back to their remembered workspaces when tiling starts");
+            reactor.tiling.use_hints_at_next_start(!rebooted);
         }
         Err(e) => log!("ignoring an unreadable hints file: {e}"),
     }
@@ -651,7 +658,11 @@ impl Daemon {
         self.refresh_other_manager();
         let journal = self.journal.take();
         if std::mem::take(&mut self.enable_when_scanned) {
-            self.reactor.tiling.restore_from = journal.clone();
+            // A state file left by a crash is newer than the layout the
+            // hints file kept from the last clean stop.
+            if journal.is_some() {
+                self.reactor.tiling.restore_from = journal.clone();
+            }
             match self.run_command(&Command::Enable(command::Toggle::On), Instant::now(), None) {
                 Ok(()) => return,
                 Err(e) => log!("start-enabled is set, but tiling stays off: {e}"),
@@ -802,6 +813,22 @@ impl Daemon {
     fn run_command(&mut self, command: &Command, issued: Instant, target: Option<WindowId>) -> Result<(), String> {
         if *command == Command::ReloadConfig {
             return self.reload_config();
+        }
+        if let Command::Enable(toggle) = command
+            && !self.started
+        {
+            // Apps are still being scanned: starting now would find no window
+            // to put back on its workspace. Start once the scans are done.
+            let on = match toggle {
+                command::Toggle::On => true,
+                command::Toggle::Off => false,
+                command::Toggle::Toggle => !self.enable_when_scanned,
+            };
+            self.enable_when_scanned = on;
+            if on {
+                log!("tiling starts once every app is scanned");
+            }
+            return Ok(());
         }
         if matches!(command, Command::Enable(_)) && !matches!(command, Command::Enable(command::Toggle::Off)) {
             // Look again right now: the last report may be two seconds old.

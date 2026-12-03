@@ -51,7 +51,11 @@ usage: fract <command>
 ";
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Old macOS versions pass a process serial number to apps opened from the Finder.
+    let mut args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).collect();
+    if args.is_empty() && opened_as_app() {
+        args.push("daemon".into());
+    }
     let code = match args.first().map(String::as_str) {
         Some("daemon") => daemon::run(&args[1..]),
         Some("recover-now") => tools::recover_now(),
@@ -66,4 +70,12 @@ fn main() {
         Some(_) => client::run(&args),
     };
     std::process::exit(code);
+}
+
+/// Whether Fract.app was opened from the Finder, Launchpad or `open`, with
+/// no terminal: then it runs the daemon. Typed in a terminal, with no
+/// arguments, `fract` prints its help instead.
+fn opened_as_app() -> bool {
+    let terminal = unsafe { libc::isatty(0) == 1 || libc::isatty(1) == 1 };
+    !terminal && paths::app_bundle().is_some()
 }

@@ -174,6 +174,19 @@ struct RawGaps {
     outer: Option<RawOuter>,
 }
 
+/// A built-in binding's key name for a Colemak typist: the last key j, k or l
+/// becomes n, e or i, which sit where Vim's keys do.
+fn colemak_direction(key: &str) -> String {
+    let (mods, last) = key.rsplit_once('-').map_or(("", key), |(m, l)| (m, l));
+    let last = match last {
+        "j" => "n",
+        "k" => "e",
+        "l" => "i",
+        other => other,
+    };
+    if mods.is_empty() { last.to_string() } else { format!("{mods}-{last}") }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMode {
@@ -361,7 +374,16 @@ impl Config {
             }
         };
 
-        let raw_modes = user.mode.or(base.mode).unwrap_or_default();
+        let own_bindings = user.mode.is_some();
+        let mut raw_modes = user.mode.or(base.mode).unwrap_or_default();
+        if !own_bindings && key_mapping == KeyMapping::Colemak {
+            // The built-in direction keys are Vim's h j k l on a US keyboard;
+            // on Colemak the same places type h n e i.
+            for raw in raw_modes.values_mut() {
+                raw.binding =
+                    std::mem::take(&mut raw.binding).into_iter().map(|(k, v)| (colemak_direction(&k), v)).collect();
+            }
+        }
         if !raw_modes.contains_key("main") {
             return Err("mode.main: the main binding mode is missing".into());
         }
@@ -834,6 +856,19 @@ mod tests {
         assert!(!c.bindings("main").is_empty(), "no [mode] table: the built-in one stays");
         let c = Config::parse("[mode.main.binding]\nalt-x = \"close\"\n").unwrap();
         assert_eq!(c.bindings("main").len(), 1, "a [mode] table replaces the built-in one");
+    }
+
+    #[test]
+    fn the_colemak_preset_alone_moves_the_direction_keys() {
+        let c = Config::parse("key-mapping.preset = \"colemak\"\n").unwrap();
+        // alt-n (Colemak n, on the US j key 38) focuses down, as alt-j does on qwerty.
+        assert_eq!(c.bindings("main").find(38, FLAG_ALTERNATE), Some(&[Command::Focus(Direction::Down)][..]));
+        // alt-i (Colemak i, on the US l key 37) focuses right.
+        assert_eq!(c.bindings("main").find(37, FLAG_ALTERNATE), Some(&[Command::Focus(Direction::Right)][..]));
+        let qwerty = Config::parse("config-version = 1\n").unwrap();
+        assert_eq!(qwerty.bindings("main").find(38, FLAG_ALTERNATE), Some(&[Command::Focus(Direction::Down)][..]));
+        assert_eq!(colemak_direction("alt-shift-k"), "alt-shift-e");
+        assert_eq!(colemak_direction("alt-minus"), "alt-minus");
     }
 
     #[test]
