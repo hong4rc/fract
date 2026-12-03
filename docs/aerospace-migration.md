@@ -9,6 +9,11 @@ fract import-aerospace > ~/.config/fract/fract.toml
 The command prints the converted config to standard output, and each setting it left out, with the reason, to
 standard error. The converted file always loads; the importer checks that before printing.
 
+You rarely need to run it: when Fract starts with no config file of its own and finds `~/.aerospace.toml` (or
+`~/.config/aerospace/aerospace.toml`), it writes the converted config to `~/.config/fract/fract.toml` itself, with
+the left-out settings as comments at the top. A changed config reaches open windows too: when a reload changes
+whether a rule floats or tiles a window, that window follows, without changing workspace.
+
 The importer drops what Fract cannot read one piece at a time, never the whole file, and writes a note for each piece:
 
 - Top-level settings Fract does not have, for example `[exec]` and its `env-vars`, or `on-mode-changed`.
@@ -67,6 +72,10 @@ When `start-at-login = true`, the note suggests `start-enabled = true` in the ne
 Fract additions:
 
 - `lalt`, `ralt` and the other left or right modifiers in binding names.
+- `key-mapping.preset = "colemak"` alone also moves the built-in direction keys to `h n e i`, as long as the config
+  has no `[mode]` tables of its own.
+- Built-in `alt-period` and `alt-shift-period` focus the next monitor and send the window there.
+- Opening Fract.app from the Finder or Launchpad starts the daemon; `fract` typed in a terminal prints its help.
 - `sticky` and `scratchpad` commands; `resize width 50%` and `resize smart +10%`.
 - `exclude-bindings-for-apps = ['bundle.id']`: every key reaches those apps while they are in front.
 - `if.app-has-other-windows` in rules, and rules that wait for late window titles (below).
