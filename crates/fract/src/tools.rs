@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::process::Command as Process;
 
+use fract_core::classify::{Class, Facts, Rules};
 use fract_core::config::{Config, import_aerospace};
 use fract_core::ipc::Request;
 use fract_core::reactor::Input;
@@ -31,22 +32,17 @@ fn bundle_or_complain() -> Option<PathBuf> {
     bundle
 }
 
-/// `fract service install|uninstall|status`: a launchd agent that starts
-/// Fract at login and restarts it after a crash (not after a clean quit).
-pub fn service(args: &[String]) -> i32 {
-    let plist = paths::launch_agent();
-    let target = format!("gui/{}", uid());
-    let service = format!("{target}/{LAUNCH_AGENT_LABEL}");
-    match args.first().map(String::as_str) {
-        Some("install") => {
-            let Some(bundle) = bundle_or_complain() else { return 1 };
-            let program = bundle.join("Contents/MacOS/fract");
-            let text = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn launch_agent_plist(program: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>
+    <key>Label</key><string>{}</string>
     <key>ProgramArguments</key>
     <array><string>{}</string><string>daemon</string></array>
     <key>RunAtLoad</key><true/>
@@ -60,8 +56,22 @@ pub fn service(args: &[String]) -> i32 {
 </dict>
 </plist>
 "#,
-                program.display()
-            );
+        xml_escape(LAUNCH_AGENT_LABEL),
+        xml_escape(program)
+    )
+}
+
+/// `fract service install|uninstall|status`: a launchd agent that starts
+/// Fract at login and restarts it after a crash (not after a clean quit).
+pub fn service(args: &[String]) -> i32 {
+    let plist = paths::launch_agent();
+    let target = format!("gui/{}", uid());
+    let service = format!("{target}/{LAUNCH_AGENT_LABEL}");
+    match args.first().map(String::as_str) {
+        Some("install") => {
+            let Some(bundle) = bundle_or_complain() else { return 1 };
+            let program = bundle.join("Contents/MacOS/fract");
+            let text = launch_agent_plist(&program.to_string_lossy());
             if let Some(dir) = plist.parent()
                 && let Err(e) = std::fs::create_dir_all(dir)
             {
@@ -326,13 +336,25 @@ pub fn recover_now() -> i32 {
     }
     let Input::Screens(screens) = display::screens(mtm) else { return 1 };
     let Some(main) = screens.first() else { return 1 };
+    let rules = Rules::builtin();
     let mut moved = 0;
     for app in workspace::running_apps() {
         let element = ax::app(app.pid, 1.0);
+        let focused = ax::focused_window_id(&element);
         for win in ax::windows(&element).unwrap_or_default() {
             let info = ax::read_window(&win, 0);
             let Some(f) = info.frame else { continue };
             if info.minimized || info.fullscreen || info.role.as_deref() != Some("AXWindow") {
+                continue;
+            }
+            // Helper windows that apps keep off screen on purpose stay where they are.
+            let facts = Facts {
+                info: &info,
+                bundle_id: app.bundle_id.as_deref(),
+                policy: app.policy,
+                focused: focused.is_some() && ax::window_id(&win) == focused,
+            };
+            if rules.classify(&facts).0 == Class::Ignore {
                 continue;
             }
             let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
@@ -353,4 +375,26 @@ pub fn recover_now() -> i32 {
     let _ = std::fs::remove_file(paths::state());
     fract_macos::log!("recover: brought back {moved} windows");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plist_escapes_the_program_path() {
+        let text = launch_agent_plist("/Users/a&b/<c>/\"d\"/it's/fract");
+        assert!(text.contains(
+            "<string>/Users/a&amp;b/&lt;c&gt;/&quot;d&quot;/it&apos;s/fract</string><string>daemon</string>"
+        ));
+        assert!(!text.contains("a&b"));
+    }
+
+    #[test]
+    fn plain_path_is_unchanged() {
+        assert!(
+            launch_agent_plist("/Applications/Fract.app/Contents/MacOS/fract")
+                .contains("<string>/Applications/Fract.app/Contents/MacOS/fract</string>")
+        );
+    }
 }

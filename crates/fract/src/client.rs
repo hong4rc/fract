@@ -89,7 +89,10 @@ impl Connection {
         let path = paths::socket();
         let stream = UnixStream::connect(&path).map_err(|e| {
             eprintln!("fract: the daemon is not running ({}: {e})", path.display());
-            eprintln!("start it with: open -g /path/to/Fract.app --args daemon");
+            match paths::app_bundle() {
+                Some(bundle) => eprintln!("start it with: open -g '{}' --args daemon", bundle.display()),
+                None => eprintln!("start it with: open -g dist/Fract.app --args daemon"),
+            }
             1
         })?;
         let reader = BufReader::new(stream.try_clone().map_err(|_| 1)?);

@@ -367,7 +367,7 @@ impl Config {
                          or the key could not be typed any more"
                     ));
                 }
-                if let Some(other) = seen.insert(combo, key.clone()) {
+                if let Some(other) = seen.insert(combo, key.to_string()) {
                     return Err(format!("mode.{mode}.binding.{other} and {path} are the same keys"));
                 }
                 bindings.insert(combo, commands(&path, value.list())?);
@@ -448,6 +448,10 @@ impl Config {
             }
             None => Vec::new(),
         };
+        // Only move-mouse runs after a monitor change; anything else would be accepted and then ignored.
+        if let Some(c) = on_focused_monitor_changed.iter().find(|c| !matches!(c, Command::MoveMouse(_))) {
+            return Err(format!("on-focused-monitor-changed: only move-mouse can run here, not {c:?}"));
+        }
 
         let exec_on_workspace_change =
             user.exec_on_workspace_change.or(base.exec_on_workspace_change).unwrap_or_default();
@@ -501,68 +505,292 @@ const AEROSPACE_UNSUPPORTED: &[(&str, &str)] = &[
     ("auto-reload-config", "not needed: Fract always reloads its config when the file changes"),
 ];
 
+/// Every top-level key a Fract config accepts.
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "config-version",
+    "start-enabled",
+    "key-mapping",
+    "default-root-container-layout",
+    "default-root-container-orientation",
+    "accordion-padding",
+    "enable-normalization-flatten-containers",
+    "enable-normalization-opposite-orientation-for-nested-containers",
+    "on-focused-monitor-changed",
+    "exclude-bindings-for-apps",
+    "exec-on-workspace-change",
+    "on-focus-changed",
+    "after-startup-command",
+    "persistent-workspaces",
+    "menu-bar",
+    "gaps",
+    "mode",
+    "on-window-detected",
+    "workspace-to-monitor-force-assignment",
+];
+
+const RULE_KEYS: &[&str] = &["if", "check-further-callbacks", "run"];
+const RULE_CONDITION_KEYS: &[&str] = &[
+    "app-id",
+    "app-name-regex-substring",
+    "window-title-regex-substring",
+    "app-has-other-windows",
+    "during-aerospace-startup",
+];
+
+fn string_lines(value: Option<&toml::Value>) -> Vec<String> {
+    match value {
+        Some(toml::Value::String(s)) => vec![s.clone()],
+        Some(toml::Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Keeps a gap number; a per-monitor list becomes its last entry, which
+/// AeroSpace uses for every monitor not named in the list.
+fn keep_gap_number(path: &str, value: &mut toml::Value, notes: &mut Vec<String>) -> bool {
+    if let toml::Value::Array(items) = value {
+        match items.last().filter(|v| v.is_integer() || v.is_float()).cloned() {
+            Some(last) => {
+                notes.push(format!(
+                    "{path}: Fract has one value for all monitors, not a list per monitor; using the last entry, {last}"
+                ));
+                *value = last;
+            }
+            None => {
+                notes.push(format!("{path}: a list without a plain number at the end is not supported; left out"));
+                return false;
+            }
+        }
+    }
+    let number = match value {
+        toml::Value::Integer(n) => Some(*n as f64),
+        toml::Value::Float(f) => Some(*f),
+        _ => None,
+    };
+    match number {
+        Some(n) if n.is_finite() && n >= 0.0 => true,
+        _ => {
+            notes.push(format!("{path}: expected a number of zero or more; left out"));
+            false
+        }
+    }
+}
+
+fn clean_gaps(gaps: &mut toml::Table, notes: &mut Vec<String>) {
+    for key in gaps.keys().cloned().collect::<Vec<_>>() {
+        let allowed: &[&str] = match key.as_str() {
+            "inner" => &["horizontal", "vertical"],
+            "outer" => &["left", "right", "top", "bottom"],
+            _ => {
+                gaps.remove(&key);
+                notes.push(format!("gaps.{key}: not a Fract setting; left out"));
+                continue;
+            }
+        };
+        let path = format!("gaps.{key}");
+        let keep = match gaps.get_mut(&key) {
+            Some(toml::Value::Table(sides)) => {
+                for side in sides.keys().cloned().collect::<Vec<_>>() {
+                    let side_path = format!("{path}.{side}");
+                    let keep = if allowed.contains(&side.as_str()) {
+                        keep_gap_number(&side_path, sides.get_mut(&side).expect("key just listed"), notes)
+                    } else {
+                        notes.push(format!("{side_path}: not a Fract setting; left out"));
+                        false
+                    };
+                    if !keep {
+                        sides.remove(&side);
+                    }
+                }
+                true
+            }
+            Some(value) => keep_gap_number(&path, value, notes),
+            None => true,
+        };
+        if !keep {
+            gaps.remove(&key);
+        }
+    }
+}
+
+/// Keeps the commands of a callback setting that parse and may run there; a
+/// setting left with no command is removed.
+fn clean_callback(table: &mut toml::Table, key: &str, can_run: fn(&Command) -> bool, notes: &mut Vec<String>) {
+    let Some(value) = table.get(key) else { return };
+    let lines = string_lines(Some(value));
+    let kept: Vec<&String> = lines
+        .iter()
+        .filter(|l| match command::parse(l) {
+            Ok(c) if can_run(&c) => true,
+            Ok(_) => {
+                notes.push(format!("{key}: {l:?} cannot run here; left out"));
+                false
+            }
+            Err(e) => {
+                notes.push(format!("{key}: {l:?}: {e}; left out"));
+                false
+            }
+        })
+        .collect();
+    if kept.len() == lines.len() {
+        return;
+    }
+    if kept.is_empty() {
+        table.remove(key);
+    } else {
+        let kept = kept.into_iter().map(|l| toml::Value::String(l.clone())).collect();
+        table.insert(key.into(), toml::Value::Array(kept));
+    }
+}
+
+fn clean_bindings(table: &mut toml::Table, notes: &mut Vec<String>) {
+    let mapping_name = match table.get("key-mapping") {
+        Some(toml::Value::String(n)) => n.clone(),
+        Some(toml::Value::Table(t)) => t.get("preset").and_then(|v| v.as_str()).unwrap_or("qwerty").to_string(),
+        _ => "qwerty".into(),
+    };
+    let mapping = KeyMapping::parse(&mapping_name).unwrap_or(KeyMapping::Qwerty);
+    let Some(toml::Value::Table(modes)) = table.get_mut("mode") else { return };
+    let mode_names: Vec<String> = modes.keys().cloned().collect();
+    for (mode, value) in modes.iter_mut() {
+        let Some(toml::Value::Table(bindings)) = value.get_mut("binding") else { continue };
+        let mut seen: HashMap<Combo, String> = HashMap::new();
+        let mut dropped = Vec::new();
+        bindings.retain(|key, value| {
+            let path = format!("mode.{mode}.binding.{key}");
+            let lines = string_lines(Some(value));
+            let commands = match lines.iter().map(|l| command::parse(l)).collect::<Result<Vec<_>, _>>() {
+                Ok(c) if !lines.is_empty() => c,
+                Ok(_) => {
+                    dropped.push(format!("{path}: empty"));
+                    return false;
+                }
+                Err(e) => {
+                    dropped.push(format!("{path} = {lines:?}: {e}"));
+                    return false;
+                }
+            };
+            let combo = match parse_combo(key, mapping) {
+                Ok(c) => c,
+                Err(e) => {
+                    dropped.push(format!("{path}: {e}; the key is not supported"));
+                    return false;
+                }
+            };
+            if mode == "main" && !combo.safe_for_typing() {
+                dropped.push(format!("{path}: main-mode bindings need alt, ctrl or cmd, or a function key"));
+                return false;
+            }
+            if let Some(target) = commands.iter().find_map(|c| match c {
+                Command::Mode(t) if !mode_names.contains(t) => Some(t),
+                _ => None,
+            }) {
+                dropped.push(format!("{path}: switches to mode {target:?}, which is not defined"));
+                return false;
+            }
+            if let Some(other) = seen.insert(combo, key.to_string()) {
+                dropped.push(format!("{path}: the same keys as {other}, which is kept"));
+                return false;
+            }
+            true
+        });
+        notes.extend(dropped);
+    }
+}
+
+fn clean_rules(rules: &mut Vec<toml::Value>, notes: &mut Vec<String>) {
+    rules.retain(|rule| {
+        let app = rule.get("if").and_then(|c| c.get("app-id")).and_then(|v| v.as_str()).unwrap_or("any app");
+        let mut unknown: Vec<String> = Vec::new();
+        if let Some(t) = rule.as_table() {
+            unknown.extend(t.keys().filter(|k| !RULE_KEYS.contains(&k.as_str())).cloned());
+        }
+        if let Some(t) = rule.get("if").and_then(|c| c.as_table()) {
+            unknown.extend(t.keys().filter(|k| !RULE_CONDITION_KEYS.contains(&k.as_str())).map(|k| format!("if.{k}")));
+            for key in ["app-name-regex-substring", "window-title-regex-substring"] {
+                if let Some(p) = t.get(key).and_then(|v| v.as_str())
+                    && let Err(e) = Regex::new(p)
+                {
+                    notes.push(format!(
+                        "on-window-detected for {app}: if.{key} is not a valid regular expression ({e}); rule left out"
+                    ));
+                    return false;
+                }
+            }
+        }
+        if !unknown.is_empty() {
+            notes.push(format!(
+                "on-window-detected for {app}: Fract has no {}; the whole rule is left out",
+                unknown.join(", ")
+            ));
+            return false;
+        }
+        let run = string_lines(rule.get("run"));
+        if run.iter().all(|l| command::parse(l).is_ok_and(|c| rule_can_run(&c))) {
+            return true;
+        }
+        notes.push(format!(
+            "on-window-detected for {app}: runs {run:?}; rules can only float, tile or move a window. \
+             Fract waits for late window titles, so a title rule usually replaces a script \
+             (see docs/aerospace-migration.md)"
+        ));
+        false
+    });
+}
+
 /// Converts an AeroSpace config to a Fract config. Returns the new file and
-/// notes about everything left out. Bindings with a command Fract does not
-/// know are left out one by one, not the whole mode.
+/// notes about everything left out. What Fract cannot read is dropped one
+/// piece at a time (a setting, a binding, a rule, a gap value), each with a
+/// note, so the result always loads.
 pub fn import_aerospace(text: &str) -> Result<(String, Vec<String>), String> {
     let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let mut notes = Vec::new();
     table.insert("config-version".into(), toml::Value::Integer(CONFIG_VERSION));
     for (key, note) in AEROSPACE_UNSUPPORTED {
-        if table.remove(*key).is_some() {
-            notes.push(format!("{key}: {note}"));
+        if let Some(value) = table.remove(*key) {
+            if *key == "start-at-login" && value.as_bool() == Some(true) {
+                notes.push(
+                    "start-at-login: use start-enabled = true (tile from the start) together with: fract service install"
+                        .into(),
+                );
+            } else {
+                notes.push(format!("{key}: {note}"));
+            }
         }
+    }
+    for key in
+        ["enable-normalization-flatten-containers", "enable-normalization-opposite-orientation-for-nested-containers"]
+    {
+        if table.get(key).and_then(|v| v.as_bool()) == Some(false) {
+            table.remove(key);
+            notes.push(format!("{key}: Fract always normalizes the tree; the setting is left out"));
+        }
+    }
+    for key in table.keys().filter(|k| !TOP_LEVEL_KEYS.contains(&k.as_str())).cloned().collect::<Vec<_>>() {
+        table.remove(&key);
+        notes.push(format!("{key}: not a Fract setting; left out"));
     }
     if let Some(toml::Value::Table(km)) = table.get_mut("key-mapping")
         && km.remove("key-notation-to-key-code").is_some()
     {
         notes.push("key-mapping.key-notation-to-key-code: not supported; use key-mapping.preset".into());
     }
-    if let Some(toml::Value::Table(modes)) = table.get_mut("mode") {
-        for (mode, value) in modes.iter_mut() {
-            let Some(toml::Value::Table(bindings)) = value.get_mut("binding") else { continue };
-            let mut dropped = Vec::new();
-            bindings.retain(|key, value| {
-                let lines: Vec<String> = match value {
-                    toml::Value::String(s) => vec![s.clone()],
-                    toml::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-                    _ => Vec::new(),
-                };
-                match lines.iter().map(|l| command::parse(l)).collect::<Result<Vec<_>, _>>() {
-                    Ok(_) if !lines.is_empty() => true,
-                    Ok(_) => {
-                        dropped.push(format!("mode.{mode}.binding.{key}: empty"));
-                        false
-                    }
-                    Err(e) => {
-                        dropped.push(format!("mode.{mode}.binding.{key} = {lines:?}: {e}"));
-                        false
-                    }
-                }
-            });
-            notes.extend(dropped);
-        }
+    if let Some(toml::Value::Table(gaps)) = table.get_mut("gaps") {
+        clean_gaps(gaps, &mut notes);
+    } else if table.remove("gaps").is_some() {
+        notes.push("gaps: expected a table; left out".into());
     }
+    clean_callback(&mut table, "on-focused-monitor-changed", |c| matches!(c, Command::MoveMouse(_)), &mut notes);
+    clean_callback(
+        &mut table,
+        "on-focus-changed",
+        |c| matches!(c, Command::MoveMouse(_) | Command::ExecAndForget(_)),
+        &mut notes,
+    );
+    clean_callback(&mut table, "after-startup-command", |c| !matches!(c, Command::Enable(_)), &mut notes);
+    clean_bindings(&mut table, &mut notes);
     if let Some(toml::Value::Array(rules)) = table.get_mut("on-window-detected") {
-        let mut dropped = Vec::new();
-        rules.retain(|rule| {
-            let run: Vec<String> = match rule.get("run") {
-                Some(toml::Value::String(s)) => vec![s.clone()],
-                Some(toml::Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-                _ => Vec::new(),
-            };
-            let ok = run.iter().all(|l| command::parse(l).is_ok_and(|c| rule_can_run(&c)));
-            if !ok {
-                let app = rule.get("if").and_then(|c| c.get("app-id")).and_then(|v| v.as_str()).unwrap_or("any app");
-                dropped.push(format!(
-                    "on-window-detected for {app}: runs {run:?}; rules can only float, tile or move a window. \
-                     Fract waits for late window titles, so a title rule usually replaces a script \
-                     (see docs/aerospace-migration.md)"
-                ));
-            }
-            ok
-        });
-        notes.extend(dropped);
+        clean_rules(rules, &mut notes);
     }
     let out = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
     // The result must load; anything else is a bug worth seeing at once.
@@ -658,6 +886,11 @@ mod tests {
         assert!(!c.menu_bar);
         assert!(Config::builtin().menu_bar);
         assert!(Config::parse("on-focus-changed = ['focus left']").unwrap_err().contains("only move-mouse"));
+        assert!(Config::parse("on-focused-monitor-changed = ['move-mouse monitor-lazy-center']").is_ok());
+        let e = Config::parse("on-focused-monitor-changed = ['focus left']").unwrap_err();
+        assert!(e.starts_with("on-focused-monitor-changed: only move-mouse"), "{e}");
+        let e = Config::parse("on-focused-monitor-changed = ['move-mouse monitor-lazy-center', 'close']").unwrap_err();
+        assert!(e.contains("only move-mouse"), "{e}");
     }
 
     #[test]
@@ -705,5 +938,106 @@ automatically-unhide-macos-hidden-apps = false
         assert_eq!(c.rules.len(), 1);
         assert!(notes.iter().any(|n| n.contains("start-at-login")));
         assert!(notes.iter().any(|n| n.contains("summon-dragons")));
+    }
+
+    fn import(text: &str) -> (Config, String, Vec<String>) {
+        let (out, notes) = import_aerospace(text).unwrap();
+        (Config::parse(&out).unwrap(), out, notes)
+    }
+
+    #[test]
+    fn import_drops_unknown_top_level_keys() {
+        let (_, out, notes) = import(
+            "accordion-padding = 10\non-mode-changed = ['exec-and-forget true']\n[exec]\ninherit-env-vars = true\n[exec.env-vars]\nPATH = '/x'\n",
+        );
+        assert!(notes.iter().any(|n| n.starts_with("exec:")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("on-mode-changed:")), "{notes:?}");
+        assert!(!out.contains("exec") && !out.contains("on-mode-changed"), "{out}");
+        assert!(out.contains("accordion-padding"));
+    }
+
+    #[test]
+    fn import_drops_binding_keys_fract_does_not_know() {
+        let (c, _, notes) = import(
+            "[mode.main.binding]\nalt-h = 'focus left'\nalt-pageUp = 'focus up'\nalt-home = 'focus down'\n\
+             alt-keypad1 = 'workspace 1'\nalt-f13 = 'workspace 2'\n",
+        );
+        assert_eq!(c.bindings("main").len(), 1);
+        assert!(c.bindings("main").find(4, FLAG_ALTERNATE).is_some());
+        for key in ["alt-pageUp", "alt-home", "alt-keypad1", "alt-f13"] {
+            assert!(notes.iter().any(|n| n.starts_with(&format!("mode.main.binding.{key}:"))), "{key}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn import_drops_a_key_that_is_unknown_for_certain() {
+        let (c, _, notes) = import("[mode.main.binding]\nalt-h = 'focus left'\nalt-nonsense = 'focus up'\n");
+        assert_eq!(c.bindings("main").len(), 1);
+        assert!(notes.iter().any(|n| n.starts_with("mode.main.binding.alt-nonsense:")), "{notes:?}");
+    }
+
+    #[test]
+    fn import_drops_bindings_that_would_stop_the_load() {
+        let (c, _, notes) = import(
+            "[mode.main.binding]\nalt-h = 'focus left'\noption-h = 'focus right'\nh = 'close'\nalt-x = 'mode nowhere'\n",
+        );
+        assert_eq!(c.bindings("main").len(), 1);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+    }
+
+    #[test]
+    fn import_takes_the_last_entry_of_a_per_monitor_gap_list() {
+        let (c, _, notes) = import(
+            "[gaps]\ninner.horizontal = 8\nouter.top = [{ monitor.main = 16 }, 24]\nouter.left = [{ monitor.main = 1 }]\n\
+             outer.bottom = 5\n",
+        );
+        assert_eq!(c.gaps.inner_horizontal, 8.0);
+        assert_eq!(c.gaps.outer_top, 24.0);
+        assert_eq!(c.gaps.outer_left, 0.0, "a list without a plain number is dropped");
+        assert_eq!(c.gaps.outer_bottom, 5.0);
+        assert!(notes.iter().any(|n| n.starts_with("gaps.outer.top:") && n.contains("24")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with("gaps.outer.left:")), "{notes:?}");
+    }
+
+    #[test]
+    fn import_handles_a_gap_list_for_the_whole_setting() {
+        let (c, _, _) = import("[gaps]\ninner = [{ monitor.main = 2 }, 6]\n");
+        assert_eq!((c.gaps.inner_horizontal, c.gaps.inner_vertical), (6.0, 6.0));
+    }
+
+    #[test]
+    fn import_drops_rules_with_conditions_fract_does_not_have() {
+        let (c, out, notes) = import(
+            "[[on-window-detected]]\nif.app-id = 'com.apple.finder'\nrun = 'layout floating'\n\
+             [[on-window-detected]]\nif.workspace = 'M'\nrun = 'layout floating'\n\
+             [[on-window-detected]]\nif.app-id = 'x.y'\nif.window-title-regex-substring = '('\nrun = 'layout floating'\n",
+        );
+        assert_eq!(c.rules.len(), 1);
+        assert!(!out.contains("workspace"), "{out}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("if.workspace")), "{notes:?}");
+    }
+
+    #[test]
+    fn import_suggests_start_enabled_for_start_at_login() {
+        let (c, _, notes) = import("start-at-login = true\n");
+        assert!(!c.start_enabled);
+        let note = notes.iter().find(|n| n.starts_with("start-at-login")).expect("a note");
+        assert!(note.contains("start-enabled = true") && note.contains("fract service install"), "{note}");
+        let (_, _, notes) = import("start-at-login = false\n");
+        assert!(notes.iter().all(|n| !n.contains("start-enabled")), "{notes:?}");
+    }
+
+    #[test]
+    fn import_drops_callback_commands_that_cannot_run_there() {
+        let (c, _, notes) = import(
+            "on-focused-monitor-changed = ['move-mouse monitor-lazy-center', 'focus left']\n\
+             on-focus-changed = ['focus left']\nafter-startup-command = ['enable on', 'layout tiling', 'frobnicate']\n\
+             enable-normalization-flatten-containers = false\n",
+        );
+        assert_eq!(c.on_focused_monitor_changed.len(), 1);
+        assert!(c.on_focus_changed.is_empty());
+        assert_eq!(c.after_startup_command.len(), 1);
+        assert_eq!(notes.len(), 5, "{notes:?}");
     }
 }

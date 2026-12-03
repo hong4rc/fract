@@ -9,12 +9,30 @@ fract import-aerospace > ~/.config/fract/fract.toml
 The command prints the converted config to standard output, and each setting it left out, with the reason, to
 standard error. The converted file always loads; the importer checks that before printing.
 
+The importer drops what Fract cannot read one piece at a time, never the whole file, and writes a note for each piece:
+
+- Top-level settings Fract does not have, for example `[exec]` and its `env-vars`, or `on-mode-changed`.
+- Bindings whose key name Fract does not know (for example `pageUp`, `home`, `keypad1` or `f13`), bindings whose
+  command Fract does not know, bindings that would clash with another one on the same keys, main-mode bindings with no
+  `alt`, `ctrl`, `cmd` or function key, and bindings that switch to a mode that does not exist.
+- Gap values that are a list per monitor, such as `outer.top = [{ monitor.main = 16 }, 24]`. Fract has one value for
+  all monitors, so the importer keeps the last entry (24, the value AeroSpace uses for monitors not listed). A list
+  with no plain number at the end is dropped.
+- Whole rules that use a condition Fract does not have, such as `if.workspace`, rules that run anything other than
+  `layout floating`, `layout tiling` or `move-node-to-workspace <name>`, and rules with an invalid regular expression.
+- Commands in `on-focused-monitor-changed` (only `move-mouse` can run there), `on-focus-changed` and
+  `after-startup-command` that cannot run in those places.
+- `enable-normalization-*` set to `false`, which Fract does not allow.
+
+When `start-at-login = true`, the note suggests `start-enabled = true` in the new file together with
+`fract service install`; the importer does not set it for you.
+
 ## What carries over unchanged
 
 - `[mode.<name>.binding]` tables, including binding modes such as `service`, and lists of commands per key.
 - `key-mapping.preset` (`qwerty` or `colemak`).
 - `[gaps]` with `inner.horizontal`, `inner.vertical` and `outer.left`, `outer.right`, `outer.top`, `outer.bottom`
-  (single numbers only; per-monitor lists are not supported).
+  (single numbers only; for a per-monitor list the importer keeps the last entry).
 - `accordion-padding`, `default-root-container-layout`, `default-root-container-orientation`.
 - `[[on-window-detected]]` rules that run `layout floating`, `layout tiling` or `move-node-to-workspace <name>`.
 - `[workspace-to-monitor-force-assignment]`.
@@ -37,7 +55,7 @@ standard error. The converted file always loads; the importer checks that before
 | AeroSpace | Fract |
 |---|---|
 | `config-version = 2` | `config-version = 1` (Fract's own numbering; the importer sets it) |
-| `start-at-login = true` | `fract service install`: a launchd agent that also restarts Fract after a crash |
+| `start-at-login = true` | `fract service install`: a launchd agent that also restarts Fract after a crash. Add `start-enabled = true` to tile from the start |
 | `automatically-unhide-macos-hidden-apps` | Not supported; hidden apps stay hidden |
 | Rules that run `exec-and-forget` scripts | Not allowed in rules. Fract's rules can do what those scripts usually work around, see below |
 | `move-workspace-to-monitor`, `summon-workspace` from another monitor | The two monitors swap workspaces |
@@ -54,7 +72,9 @@ Fract additions:
 - Closing the focused window or quitting its app keeps you on the workspace (the next window there gets focus), or,
   if the workspace is now empty, returns you to the workspace you came from; the app macOS brings forward on its own is
   ignored. AeroSpace follows macOS and can land on any workspace.
-- Dragging a tiled window's edge resizes it in the layout; dropping a tiled window onto another swaps them.
+- Dragging a tiled window's edge resizes it in the layout; dropping a tiled window onto another swaps them. This works
+  only for the window that has focus when the mouse button goes down; dragging any other tiled window snaps it back
+  to its place when you let go, with no message. Click the window first, then drag it.
 - After a restart of the Mac, windows go back to their workspaces by app and title when tiling starts.
 - `fract doctor`, `fract recover`, `fract list-monitors`, `fract service install`.
 
