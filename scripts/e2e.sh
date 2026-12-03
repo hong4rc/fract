@@ -53,6 +53,23 @@ PASS=0
 FAIL=0
 TPID=""
 AEROSPACE_WAS_RUNNING=""
+SERVICE="gui/$(id -u)/dev.fract.Fract"
+SERVICE_PLIST="$HOME/Library/LaunchAgents/dev.fract.Fract.plist"
+SERVICE_WAS_LOADED=""
+
+# The launchd service would ignore the test daemon's options and manage every
+# window, so it is unloaded for the run and loaded again at the end.
+unload_service() {
+  launchctl print "$SERVICE" >/dev/null 2>&1 || return 0
+  SERVICE_WAS_LOADED=1
+  launchctl bootout "$SERVICE"
+  for _ in $(seq 50); do pgrep -f "Fract.app/Contents/MacOS/fract daemon" >/dev/null || return 0; sleep 0.1; done
+}
+reload_service() {
+  [[ -n $SERVICE_WAS_LOADED ]] || return 1
+  bash "$ROOT/scripts/run-daemon.sh" --stop >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/$(id -u)" "$SERVICE_PLIST"
+}
 
 # --- helpers -----------------------------------------------------------------
 # The test windows as JSON (pid filter), and the main monitor's usable area.
@@ -91,8 +108,9 @@ enable() { for _ in $(seq 30); do "$F" enable on >/dev/null 2>&1 && return 0; sl
 cleanup() {
   "$F" enable off >/dev/null 2>&1 || true
   [[ -n $TPID ]] && kill "$TPID" 2>/dev/null || true
-  # Back to the everyday daemon: watching only, all windows.
-  bash "$ROOT/scripts/run-daemon.sh" >/dev/null 2>&1 || true
+  # Back to the everyday daemon: through the service when it was loaded,
+  # otherwise watching only, all windows.
+  reload_service || bash "$ROOT/scripts/run-daemon.sh" >/dev/null 2>&1 || true
   rm -f "$CFG"
   if [[ -n $AEROSPACE_WAS_RUNNING ]]; then pgrep -xq AeroSpace || open -g -a AeroSpace; fi
 }
@@ -108,6 +126,7 @@ if pgrep -xq AeroSpace; then
   for _ in $(seq 50); do pgrep -xq AeroSpace || break; sleep 0.1; done
   pgrep -xq AeroSpace && { note "AeroSpace did not quit"; exit 3; }
 fi
+unload_service
 "$TESTWIN" 3 >/dev/null &
 TPID=$!
 sleep 1.5

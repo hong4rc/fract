@@ -24,13 +24,18 @@ stop() {
 if [[ ${1:-} == --stop ]]; then stop; echo "stopped"; exit 0; fi
 [[ ${1:-} == -- ]] && shift
 
+SERVICE="gui/$(id -u)/dev.fract.Fract"
+if (($# > 0)) && launchctl print "$SERVICE" >/dev/null 2>&1; then
+  echo "refusing to start: the launchd service $SERVICE is loaded and would ignore the options $*." >&2
+  echo "Unload it first (launchctl bootout $SERVICE) and bootstrap it again afterwards." >&2
+  exit 1
+fi
+
 (cd "$ROOT" && cargo build --release --quiet)
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 "$ROOT/scripts/bundle.sh" "$ROOT/target/release/fract" "$VERSION" >/dev/null
-SERVICE="gui/$(id -u)/dev.fract.Fract"
 if launchctl print "$SERVICE" >/dev/null 2>&1; then
   # Installed with fract service install: launchd owns the daemon.
-  (($# == 0)) || echo "note: launchd starts Fract, so the options $* are not used" >&2
   # A clean quit first (windows come back), then launchd starts the new build.
   "$FRACT" quit >/dev/null 2>&1 || true
   for _ in $(seq 50); do pgrep -f "$PATTERN" >/dev/null || break; sleep 0.1; done

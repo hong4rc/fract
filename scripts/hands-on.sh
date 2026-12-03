@@ -15,6 +15,24 @@ OUT="$HOME/Library/Logs/Fract/hands-on.txt"
 SUPPORT="$HOME/Library/Application Support/Fract"
 CONFIG="$HOME/.config/fract/fract.toml"
 
+SERVICE="gui/$(id -u)/dev.fract.Fract"
+SERVICE_PLIST="$HOME/Library/LaunchAgents/dev.fract.Fract.plist"
+SERVICE_WAS_LOADED=""
+
+# The launchd service would ignore the test daemon's options and manage every
+# window, so it is unloaded for the run and loaded again at the end.
+unload_service() {
+  launchctl print "$SERVICE" >/dev/null 2>&1 || return 0
+  SERVICE_WAS_LOADED=1
+  launchctl bootout "$SERVICE"
+  for _ in $(seq 50); do pgrep -f "Fract.app/Contents/MacOS/fract daemon" >/dev/null || return 0; sleep 0.1; done
+}
+reload_service() {
+  [[ -n $SERVICE_WAS_LOADED ]] || return 1
+  bash "$ROOT/scripts/run-daemon.sh" --stop >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/$(id -u)" "$SERVICE_PLIST"
+}
+
 note() { echo "$*" | tee -a "$OUT"; }
 pause() { read -r -p "$1 Then press Enter here. " _; }
 ask() { local a; read -r -p "$1 (y/n): " a; [[ $a == y* ]]; }
@@ -41,6 +59,7 @@ quit_aerospace() {
 
 finish() {
   "$F" enable off >/dev/null 2>&1 || true
+  reload_service || true
   pgrep -xq AeroSpace || open -g -a AeroSpace
 }
 
@@ -74,8 +93,9 @@ note "config in use: $CONFIG"
 
 echo "Building Fract and restarting it with timing on..."
 echo "(macOS may ask for your login keychain password to sign Fract; allow it.)"
-bash "$ROOT/scripts/run-daemon.sh" -- --timing --config "$CONFIG" >/dev/null
+unload_service
 trap finish EXIT
+bash "$ROOT/scripts/run-daemon.sh" -- --timing --config "$CONFIG" >/dev/null
 
 # --- part 0: the automated test ----------------------------------------------
 echo
