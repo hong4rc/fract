@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::classify::Class;
 use crate::command::{Command, LayoutArg, MonitorTarget, MouseTarget, Volume, WorkspaceTarget};
-use crate::config::{Config, MonitorPattern, WindowRule};
+use crate::config::{Config, MonitorPattern, WindowRule, rule_outcome};
 use crate::ipc::{Event, MonitorView, WorkspaceView};
 use crate::layout::{Amount, ContainerLayout, Dimension, Direction, Layout, Orientation, SavedNode};
 use crate::model::{Model, Rect, Window, WindowId};
@@ -44,6 +44,10 @@ const TITLE_WAIT: Duration = Duration::from_millis(1500);
 /// case it is macOS reacting to the frontmost app quitting (its quit can be
 /// reported after the next app's activation).
 const SHOW_DELAY: Duration = Duration::from_millis(100);
+/// How long after Fract replaces a focus request an app may still carry out
+/// the old one (it was busy, Finder after a close for one) without that
+/// counting as the owner's choice.
+const STALE_FOCUS: Duration = Duration::from_millis(500);
 
 /// How long after the mouse button is released the window's frame is read,
 /// so the app's last move report is in.
@@ -105,6 +109,10 @@ pub struct HintStore {
     /// find every window by them.
     #[serde(default)]
     pub layout: Option<Journal>,
+    /// Each app's workspace, by bundle id: where its most recently focused
+    /// window was. A launched app's first window goes there.
+    #[serde(default)]
+    pub apps: BTreeMap<String, String>,
 }
 
 impl HintStore {
@@ -128,6 +136,9 @@ impl HintStore {
 
 /// How many hints are kept.
 const MAX_HINTS: usize = 300;
+
+/// How long after an app's launch its first window counts as the launch's.
+const LAUNCH_WINDOW: Duration = Duration::from_secs(20);
 
 /// How often the hints file is written at most while tiling runs.
 const HINTS_EVERY: Duration = Duration::from_secs(60);
@@ -276,6 +287,10 @@ pub struct Tiling {
     /// A focus change Fract asked for (`None`: "no window", after switching to
     /// an empty workspace), and when.
     pending_focus: Option<(Option<WindowId>, Instant)>,
+    /// The window Fract last asked macOS to focus.
+    requested: Option<WindowId>,
+    /// A focus request Fract replaced with a newer one, and when.
+    superseded: Option<(WindowId, Instant)>,
     /// Fract chose "no window" on purpose (an empty workspace was shown):
     /// the window macOS kept focused then, now parked. Only a different
     /// focus is a real change; that one never brings its workspace back.
@@ -312,6 +327,8 @@ pub struct Tiling {
     pub now: Instant,
     /// New windows waiting for their title, since when.
     waiting_for_title: HashMap<WindowId, Instant>,
+    /// Log lines about window rules applied to new windows, for the reactor.
+    notes: Vec<String>,
     /// A wake-up already asked for, so the waiting windows are placed in time.
     wake_at: Option<Instant>,
     /// Recently focused windows, most recent first (for focus-back-and-forth).
@@ -327,6 +344,10 @@ pub struct Tiling {
     /// leave every other window alone (`fract daemon --only-pid <pid>`).
     pub only_pids: Option<HashSet<i32>>,
     hints_saved_at: Option<Instant>,
+    /// Apps launched lately that have shown no window yet, with when.
+    launches: HashMap<i32, Instant>,
+    /// The apps' workspaces in the hint store changed since the last save.
+    hints_dirty: bool,
     last_journal: Option<Option<Journal>>,
     last_views: Option<Vec<WorkspaceView>>,
 }
@@ -339,34 +360,6 @@ pub fn name_order(a: &str, b: &str) -> Ordering {
         (Err(_), Ok(_)) => Ordering::Greater,
         (Err(_), Err(_)) => a.cmp(b),
     }
-}
-
-/// What the window rules say about a window: float or tile, and a workspace.
-fn rule_outcome(
-    rules: &[WindowRule],
-    bundle: Option<&str>,
-    name: &str,
-    title: &str,
-    has_other: bool,
-) -> (Option<Class>, Option<String>) {
-    let (mut class, mut workspace) = (None, None);
-    for rule in rules {
-        if !rule.matches(bundle, name, title, has_other) {
-            continue;
-        }
-        for c in &rule.run {
-            match c {
-                Command::Layout(args) if args.contains(&LayoutArg::Floating) => class = Some(Class::Float),
-                Command::Layout(_) => class = Some(Class::Tile),
-                Command::MoveNodeToWorkspace { target: WorkspaceTarget::Name(n), .. } => workspace = Some(n.clone()),
-                _ => {}
-            }
-        }
-        if !rule.check_further {
-            break;
-        }
-    }
-    (class, workspace)
 }
 
 fn center(r: &Rect) -> (f64, f64) {
@@ -400,6 +393,8 @@ impl Tiling {
             previous_workspace: None,
             mode: "main".into(),
             pending_focus: None,
+            requested: None,
+            superseded: None,
             empty_by_choice: None,
             mac_focus_before: None,
             deferred_show: None,
@@ -415,6 +410,7 @@ impl Tiling {
             restore_from: None,
             now: Instant::now(),
             waiting_for_title: HashMap::new(),
+            notes: Vec::new(),
             wake_at: None,
             history: Vec::new(),
             callbacks: Vec::new(),
@@ -422,6 +418,8 @@ impl Tiling {
             hint_store: HintStore::default(),
             only_pids: None,
             hints_saved_at: None,
+            launches: HashMap::new(),
+            hints_dirty: false,
             last_journal: None,
             last_views: None,
         }
@@ -553,6 +551,8 @@ impl Tiling {
         self.sticky.clear();
         self.summoned = None;
         self.pending_focus = None;
+        self.requested = None;
+        self.superseded = None;
         self.empty_by_choice = None;
         self.last_views = None;
         self.mode = "main".into();
@@ -646,7 +646,7 @@ impl Tiling {
 
     fn save_hints(&mut self, model: &Model, force: bool, fx: &mut Vec<Effect>) {
         let due = force || self.hints_saved_at.is_none_or(|at| self.now.duration_since(at) >= HINTS_EVERY);
-        if due && self.record_hints(model) {
+        if due && (self.record_hints(model) | std::mem::take(&mut self.hints_dirty)) {
             self.hints_saved_at = Some(self.now);
             fx.push(Effect::SaveHints(self.hint_store.clone()));
         }
@@ -777,6 +777,8 @@ impl Tiling {
         self.press = None;
         self.pending_drag = None;
         self.pending_focus = None;
+        self.requested = None;
+        self.superseded = None;
         self.empty_by_choice = None;
         self.waiting_for_title.clear();
         if !keep_state {
@@ -814,19 +816,43 @@ impl Tiling {
         let frame = w.info.frame;
         let pid = w.pid;
         let has_other = self.home.keys().any(|other| model.windows.get(other).is_some_and(|o| o.pid == pid));
-        let (forced, mut target) = rule_outcome(&self.config.rules, bundle.as_deref(), &name, &title, has_other);
-        if let Some(class) = forced
-            && let Some(window) = model.windows.get_mut(&id)
-        {
-            window.forced = Some(class);
+        let outcome = rule_outcome(&self.config.rules, bundle.as_deref(), &name, &title, has_other);
+        // The reactor logged the built-in classification; say what the
+        // owner's rules changed, so the log matches what happens.
+        if let Some(class) = outcome.class {
+            self.notes.push(format!("window {} of {name}: {class:?} by {}", id.0, outcome.by.join(", ")));
+            if let Some(window) = model.windows.get_mut(&id) {
+                window.forced = Some(class);
+            }
         }
+        // Where the window goes. A window an app opens while it runs (Cmd-N)
+        // goes to the focused workspace. Fract's start and an app's launch put
+        // windows back where they were: by title, else where the app was last
+        // used. A workspace rule counts only before Fract has seen the app,
+        // except a rule that picks the window by its title.
+        let launching = !at_start && !has_other && self.just_launched(pid);
+        let remembered = bundle.as_ref().and_then(|b| self.hint_store.apps.get(b)).cloned();
         let hinted = || {
             let key = (bundle.clone()?, self.hint_store.title_hash(&title));
             self.session_hints.get(&key).cloned()
         };
-        if target.is_none() && at_start {
-            target = hinted();
+        let by_rule = || outcome.workspace.clone().map(|ws| (ws, outcome.by.join(", ")));
+        let placed = if outcome.workspace_by_title {
+            by_rule()
+        } else if at_start {
+            hinted()
+                .map(|ws| (ws, "where the window was".to_string()))
+                .or(remembered.map(|ws| (ws, "where the app was last used".into())))
+                .or_else(by_rule)
+        } else if launching {
+            remembered.map(|ws| (ws, "where the app was last used".into())).or_else(by_rule)
+        } else {
+            None
+        };
+        if let Some((ws, why)) = &placed {
+            self.notes.push(format!("window {} of {name}: workspace {ws}, {why}", id.0));
         }
+        let target = placed.map(|(ws, _)| ws);
         target.unwrap_or_else(|| {
             let on_monitor =
                 frame.and_then(|f| self.monitors.iter().find(|m| contains_point(&m.screen.frame, center(&f))));
@@ -835,6 +861,50 @@ impl Tiling {
                 _ => self.focused_workspace.clone(),
             }
         })
+    }
+
+    /// An app was launched: its first window, if it comes within
+    /// `LAUNCH_WINDOW`, goes where the app was last used.
+    pub fn app_launched(&mut self, pid: i32, now: Instant) {
+        self.launches.retain(|_, at| now.duration_since(*at) < LAUNCH_WINDOW);
+        self.launches.insert(pid, now);
+    }
+
+    fn just_launched(&mut self, pid: i32) -> bool {
+        self.launches.remove(&pid).is_some_and(|at| self.now.duration_since(at) < LAUNCH_WINDOW)
+    }
+
+    /// Remembers each app's workspace: the one of its most recently focused
+    /// window. Saved with the hints, so it lasts after the app quits and
+    /// after a restart.
+    fn remember_apps(&mut self, model: &Model) {
+        let mut chosen: HashMap<String, (usize, WindowId, String)> = HashMap::new();
+        for (id, ws) in &self.home {
+            if ws == SCRATCHPAD {
+                continue;
+            }
+            let Some(bundle) =
+                model.windows.get(id).and_then(|w| model.apps.get(&w.pid)).and_then(|a| a.info.bundle_id.clone())
+            else {
+                continue;
+            };
+            let rank = self.history.iter().position(|h| h == id).unwrap_or(usize::MAX);
+            let better = chosen.get(&bundle).is_none_or(|(r, other, _)| (rank, *id) < (*r, *other));
+            if better {
+                chosen.insert(bundle, (rank, *id, ws.clone()));
+            }
+        }
+        for (bundle, (_, _, ws)) in chosen {
+            if self.hint_store.apps.get(&bundle) != Some(&ws) {
+                self.hint_store.apps.insert(bundle, ws);
+                self.hints_dirty = true;
+            }
+        }
+    }
+
+    /// Log lines gathered since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// Applies changed window rules to the windows already managed: a window
@@ -855,8 +925,8 @@ impl Tiling {
             let name = app.map(|a| a.info.name.clone()).unwrap_or_default();
             let has_other = ids[..i].iter().any(|o| model.windows.get(o).is_some_and(|o| o.pid == w.pid));
             let title = w.info.title.clone();
-            let before = rule_outcome(old, bundle.as_deref(), &name, &title, has_other).0;
-            let now = rule_outcome(&self.config.rules, bundle.as_deref(), &name, &title, has_other).0;
+            let before = rule_outcome(old, bundle.as_deref(), &name, &title, has_other).class;
+            let now = rule_outcome(&self.config.rules, bundle.as_deref(), &name, &title, has_other).class;
             if before != now
                 && let Some(w) = model.windows.get_mut(id)
             {
@@ -973,6 +1043,7 @@ impl Tiling {
                 state.attempts = 0;
             }
         }
+        self.remember_apps(model);
         if changed {
             self.collect_garbage();
         }
@@ -986,12 +1057,10 @@ impl Tiling {
         let w = &model.windows[&id];
         let title = w.info.title.as_str();
         let untitled = title.is_empty() || title.starts_with("Untitled") || title == "about:blank";
-        let bundle = model.apps.get(&w.pid).and_then(|a| a.info.bundle_id.as_deref());
-        let title_rules = self
-            .config
-            .rules
-            .iter()
-            .any(|r| r.title.is_some() && r.app_id.as_deref().is_some_and(|a| Some(a) == bundle));
+        let app = model.apps.get(&w.pid);
+        let bundle = app.and_then(|a| a.info.bundle_id.as_deref());
+        let name = app.map(|a| a.info.name.as_str()).unwrap_or_default();
+        let title_rules = self.config.rules.iter().any(|r| r.title.is_some() && r.names(bundle, name));
         if !untitled || !title_rules {
             return false;
         }
@@ -1046,6 +1115,20 @@ impl Tiling {
     pub fn follow_focus(&mut self, model: &Model, before: Option<WindowId>, fx: &mut Vec<Effect>) -> bool {
         let reported = model.focused_window();
         let Some(id) = reported.filter(|_| reported != before) else { return false };
+        if let Some((stale, at)) = self.superseded
+            && stale == id
+            && self.now.duration_since(at) <= STALE_FOCUS
+            && !self.home.get(&id).is_some_and(|ws| self.visible(ws))
+        {
+            // An app carried out a focus request Fract had already replaced:
+            // not the owner's choice. Focus goes back to the newer window.
+            self.superseded = None;
+            if let Some(want) = self.requested.filter(|w| *w != id) {
+                let now = self.now;
+                self.focus(model, Some(want), now, fx);
+            }
+            return false;
+        }
         if let Some(held) = self.empty_by_choice {
             if held == Some(id) {
                 return false; // still the parked window from before the switch
@@ -1207,6 +1290,10 @@ impl Tiling {
         // "No window" on purpose: macOS keeps focus where it was.
         self.empty_by_choice = if id.is_none() { Some(model.focused_window()) } else { None };
         self.pending_focus = Some((id, now));
+        if let Some(old) = self.requested.filter(|old| Some(*old) != id) {
+            self.superseded = Some((old, now));
+        }
+        self.requested = id;
     }
 
     /// After the focused window closed or its app quit: stay on the

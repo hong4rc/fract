@@ -745,8 +745,15 @@ impl Daemon {
                     if let Some(dir) = self.config_path.parent() {
                         let _ = std::fs::create_dir_all(dir);
                     }
-                    let starter = "# Fract config. Settings left out keep the built-in values;\n\
-                                   # see the repository's config/default-config.toml.\nconfig-version = 1\n";
+                    let starter = "# Fract config: only what you change. Settings left out keep the built-in\n\
+                                   # values (config/default-config.toml in Fract's repository). For example:\n\
+                                   #\n\
+                                   # gaps = 8\n\
+                                   # [workspaces]\n\
+                                   # keys = \"1-9 a-z\"\n\
+                                   # [apps]\n\
+                                   # \"com.apple.finder\" = \"float\"\n\
+                                   # Slack = 3\n";
                     let _ = std::fs::write(&self.config_path, starter);
                 }
                 spawn(&["/usr/bin/open".into(), "-t".into(), self.config_path.display().to_string()], &[]);
@@ -859,16 +866,18 @@ impl Daemon {
         if self.config_text.as_ref() == Some(&text) {
             return Ok(());
         }
+        let layout = crate::tools::keyboard_layout();
         let config = match &text {
-            Some(t) => Config::parse(t).map_err(|e| format!("{}: {e}", self.config_path.display())),
-            None => Ok(Config::builtin()),
+            Some(t) => Config::parse_for(t, layout).map_err(|e| format!("{}: {e}", self.config_path.display())),
+            None => Ok(Config::builtin_for(layout)),
         };
         match config {
             Ok(config) => {
                 log!(
-                    "config: {} ({} key bindings)",
+                    "config: {} ({} key bindings, {:?} keyboard)",
                     if text.is_some() { self.config_path.display().to_string() } else { "built-in".into() },
-                    config.modes.values().map(|b| b.len()).sum::<usize>()
+                    config.modes.values().map(|b| b.len()).sum::<usize>(),
+                    config.key_mapping
                 );
                 self.config_text = Some(text);
                 let mut fx = self.reactor.set_config(config);

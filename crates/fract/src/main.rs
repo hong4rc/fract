@@ -47,6 +47,10 @@ usage: fract <command>
                            start Fract at login and restart it after a crash
   doctor                   check this Mac's settings that matter to Fract
   import-aerospace [file]  print a Fract config made from an AeroSpace config
+  tidy-config [file] [--write]
+                           print the config (Fract's own by default) in the short
+                           form: only what differs from the built-in config, one
+                           line per app; --write replaces it, keeping <file>.bak
   version                  print the version
 ";
 

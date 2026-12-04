@@ -7,7 +7,10 @@ configs, so an AeroSpace user can switch without rewriting anything.
   switching workspace hides the others. Everything is driven from the keyboard.
 - **Your AeroSpace setup, at once.** On its first start, with no config of its own, Fract converts
   `~/.aerospace.toml`: key bindings, binding modes, Colemak, gaps and window rules.
-- **Layouts that survive.** Quitting or upgrading Fract keeps every window on its workspace and in its place. After
+- **A short config.** Only what differs from the built-in settings: a workspace per key is one line, and a window
+  rule is one line per app. `fract tidy-config --write` shortens a long config and checks it still binds the same keys.
+- **Layouts that survive.** An app you launch opens on the workspace where you last used it, with no config.
+  Quitting or upgrading Fract keeps every window on its workspace and in its place. After
   a restart of the Mac, windows find their workspace again by app and title. A crash, a logout or a shutdown never
   leaves a window hidden: the next start brings it back.
 - **Rules that wait for the title.** Browsers name a new window "Untitled" and set the real title later; Fract waits
@@ -68,33 +71,52 @@ hidden window back on screen.
 | `alt-shift-space` | Float the window, or tile it again |
 | `alt-shift-semicolon` | Service mode: reload config, reset layout, join windows |
 
-With `key-mapping.preset = "colemak"`, the direction keys are `h n e i` instead.
+On a Mac set to the Colemak layout, the direction keys are `h n e i` instead: Fract reads the keyboard layout macOS
+uses (`keyboard = "auto"`, the default), and `keyboard = "colemak"` or `"qwerty"` fixes it.
 
 ## Configure
 
-The config is `~/.config/fract/fract.toml`, in AeroSpace's syntax. Settings you leave out keep the values in
+The config is `~/.config/fract/fract.toml`. It holds only what you change: settings you leave out keep the values in
 [config/default-config.toml](config/default-config.toml), and the file reloads by itself when saved.
 
 ```toml
-config-version = 1
-key-mapping.preset = "colemak"
+gaps = 8
 
-[gaps]
-inner.horizontal = 8
-inner.vertical = 8
+[workspaces]
+keys = "1-9 a-z"            # alt-<key> goes to the workspace, alt-shift-<key> sends the window there
 
-# Finder floats; Slack always opens on workspace 3.
-[[on-window-detected]]
-if.app-id = "com.apple.finder"
-run = "layout floating"
+[apps]                      # bundle id or app name = workspace, "float", "tile", or a table
+Ghostty = 1
+"com.tinyspeck.slackmacgap" = 3
+"com.apple.finder" = "float"
+"us.zoom.xos" = { float = true, tile-title = "^Zoom Meeting$" }   # Zoom: the meeting tiles, the rest floats
 
-[[on-window-detected]]
-if.app-id = "com.tinyspeck.slackmacgap"
-run = "move-node-to-workspace 3"
+[keys]                      # added to the built-in bindings; [] removes one
+alt-enter = "exec-and-forget open -na Ghostty"
+alt-comma = []
 ```
 
-`fract list-apps` shows each app's id. To convert an AeroSpace config by hand:
-`fract import-aerospace > ~/.config/fract/fract.toml`.
+- `[workspaces]` skips keys bound to something else already, so `a-z` leaves the direction keys alone. Letters name
+  workspaces in capitals (`alt-a` goes to `A`).
+- An `[apps]` table takes `workspace`, `float` (true or false), `float-title` and `tile-title` (a regular expression
+  matched against the window title), and `float-extra-windows` (windows that open while the app has another one).
+  The title parts win over `float`.
+- New windows open on the workspace you are on (Cmd-N in a terminal opens beside it). An app you launch goes back to
+  the workspace where you last used it, which Fract remembers by itself, so most setups need no `workspace` at all: an
+  `[apps]` workspace only counts the first time Fract sees the app. A rule that picks windows by title still places
+  them.
+- Built in: small Apple utilities (Calculator, System Settings, FaceTime and a few more) float, and browsers' sign-in,
+  sign-up and consent windows float. An entry of your own for the same app overrides it.
+- `[keys.service]` adds to the service mode the same way.
+- AeroSpace's syntax (`[mode.main.binding]`, `[[on-window-detected]]`, `key-mapping.preset`) works too, and both can
+  be mixed. A `[mode]` table replaces all the built-in bindings of that mode; `[[on-window-detected]]` rules apply
+  after the `[apps]` entries.
+
+`fract list-apps` shows each app's bundle id. To convert an AeroSpace config by hand:
+`fract import-aerospace > ~/.config/fract/fract.toml`; the result is in the short form. To shorten a config in
+AeroSpace's syntax, run `fract tidy-config` to see the result, then `fract tidy-config --write` to replace the file
+(the old one stays as `fract.toml.bak`). It checks that the new file binds the same keys and has the same settings,
+and lists any window the new rules would place differently.
 
 ## Command line
 

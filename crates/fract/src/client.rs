@@ -27,6 +27,7 @@ pub fn run(args: &[String]) -> i32 {
         "doctor" => return crate::tools::doctor(),
         "service" => return crate::tools::service(&args[1..]),
         "import-aerospace" => return crate::tools::import(&args[1..]),
+        "tidy-config" => return crate::tools::tidy_config(&args[1..]),
         "debug-window" => {
             let id = args.iter().skip(1).find(|a| !a.starts_with("--")).and_then(|a| a.parse().ok());
             let Some(window_id) = id else {

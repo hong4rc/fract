@@ -209,9 +209,17 @@ impl Combo {
 
 /// The binding table the event tap looks keys up in. Built once per config
 /// load and never changed, so the tap can read it without waiting.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Bindings {
     by_key: HashMap<u16, Vec<(Combo, Vec<Command>)>>,
+}
+
+impl PartialEq for Bindings {
+    /// The same keys bound to the same commands, in whatever order they
+    /// were added.
+    fn eq(&self, other: &Bindings) -> bool {
+        self.len() == other.len() && self.iter().all(|(combo, commands)| other.get(combo) == Some(commands))
+    }
 }
 
 impl Bindings {
@@ -222,6 +230,31 @@ impl Bindings {
         list.push((combo, commands));
         // Bindings that name a side are more specific: try them first.
         list.sort_by_key(|(c, _)| std::cmp::Reverse(c.sided.count_ones()));
+    }
+
+    /// Takes away the binding of exactly these keys, if there is one.
+    pub fn remove(&mut self, combo: Combo) {
+        if let Some(list) = self.by_key.get_mut(&combo.key) {
+            list.retain(|(c, _)| *c != combo);
+            if list.is_empty() {
+                self.by_key.remove(&combo.key);
+            }
+        }
+    }
+
+    /// Whether the key with these modifiers is bound, on either side.
+    pub fn has(&self, combo: Combo) -> bool {
+        self.by_key.get(&combo.key).is_some_and(|list| list.iter().any(|(c, _)| c.generic == combo.generic))
+    }
+
+    /// The commands bound to exactly these keys.
+    pub fn get(&self, combo: Combo) -> Option<&[Command]> {
+        self.by_key.get(&combo.key)?.iter().find(|(c, _)| *c == combo).map(|(_, commands)| commands.as_slice())
+    }
+
+    /// Every binding.
+    pub fn iter(&self) -> impl Iterator<Item = (Combo, &[Command])> {
+        self.by_key.values().flatten().map(|(c, commands)| (*c, commands.as_slice()))
     }
 
     pub fn is_empty(&self) -> bool {

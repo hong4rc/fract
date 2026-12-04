@@ -1,7 +1,7 @@
 //! Commands that work without the daemon: start at login (`service`),
 //! checks of the Mac's settings (`doctor`), converting an AeroSpace config
-//! (`import-aerospace`), and bringing back windows a crash left off screen
-//! (`recover`).
+//! (`import-aerospace`) and shortening a Fract one (`tidy-config`), and
+//! bringing back windows a crash left off screen (`recover`).
 
 use std::path::PathBuf;
 use std::process::Command as Process;
@@ -9,7 +9,9 @@ use std::process::Command as Process;
 use fract_core::classify::{Class, Facts, Rules};
 use fract_core::config::{Config, import_aerospace};
 use fract_core::ipc::Request;
+use fract_core::keys::KeyMapping;
 use fract_core::reactor::Input;
+use fract_core::tidy::tidy;
 use fract_macos::{ax, display, workspace};
 use objc2::MainThreadMarker;
 
@@ -142,6 +144,28 @@ fn defaults(domain: &str, key: &str) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// The keyboard layout macOS types with, for `keyboard = "auto"`. An input
+/// method (Vietnamese, Japanese) keeps the layout under it, which is the one
+/// read here.
+pub fn keyboard_layout() -> KeyMapping {
+    match defaults("com.apple.HIToolbox", "AppleCurrentKeyboardLayoutInputSourceID") {
+        Some(id) if id.to_lowercase().ends_with(".colemak") => KeyMapping::Colemak,
+        _ => KeyMapping::Qwerty,
+    }
+}
+
+/// An installed app's name from its bundle id, as Spotlight knows it.
+fn app_name(bundle_id: &str) -> Option<String> {
+    if !bundle_id.contains('.') || !bundle_id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) {
+        return None;
+    }
+    let query = format!("kMDItemCFBundleIdentifier == '{bundle_id}'");
+    let out = Process::new("/usr/bin/mdfind").arg(query).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let path = std::path::Path::new(text.lines().find(|l| l.ends_with(".app"))?);
+    Some(path.file_stem()?.to_string_lossy().into_owned())
+}
+
 unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
@@ -220,8 +244,13 @@ pub fn doctor() -> i32 {
         ),
     );
 
+    let layout = keyboard_layout();
+    line(
+        true,
+        format!("keyboard layout: {} (what keyboard = \"auto\" binds keys by)", format!("{layout:?}").to_lowercase()),
+    );
     match std::fs::read_to_string(paths::config()) {
-        Ok(text) => match Config::parse(&text) {
+        Ok(text) => match Config::parse_for(&text, layout) {
             Ok(_) => line(true, format!("config {} loads", paths::config().display())),
             Err(e) => line(false, format!("config {}: {e}", paths::config().display())),
         },
@@ -265,6 +294,24 @@ pub fn doctor() -> i32 {
     i32::from(problems > 0)
 }
 
+/// An AeroSpace config in Fract's short form, with notes: what was left
+/// out, and what the short form does differently. Falls back to the long
+/// form if the short one cannot be made.
+fn convert(text: &str) -> Result<(String, Vec<String>), String> {
+    let (long, mut notes) = import_aerospace(text)?;
+    let mut notes: Vec<String> = notes.drain(..).map(|n| format!("left out: {n}")).collect();
+    match tidy(&long, keyboard_layout(), &app_name) {
+        Ok(t) => {
+            notes.extend(t.notes);
+            Ok((t.text, notes))
+        }
+        Err(e) => {
+            notes.push(format!("kept in AeroSpace's syntax: {e}"));
+            Ok((long, notes))
+        }
+    }
+}
+
 /// `fract import-aerospace [file]`: prints a Fract config made from an
 /// AeroSpace config, with notes on what was left out.
 pub fn import(args: &[String]) -> i32 {
@@ -272,11 +319,11 @@ pub fn import(args: &[String]) -> i32 {
         eprintln!("fract: no AeroSpace config found; give its path: fract import-aerospace <file>");
         return 1;
     };
-    match import_aerospace(&text) {
+    match convert(&text) {
         Ok((out, notes)) => {
             println!("# Converted by fract import-aerospace from {}\n{out}", path.display());
             for note in &notes {
-                eprintln!("left out: {note}");
+                eprintln!("{note}");
             }
             eprintln!("Save it with: fract import-aerospace > {}", paths::config().display());
             0
@@ -286,6 +333,57 @@ pub fn import(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `fract tidy-config [file] [--write]`: prints the config (by default
+/// Fract's own) in the short form; `--write` replaces the file, keeping the
+/// old one beside it as `<file>.bak`.
+pub fn tidy_config(args: &[String]) -> i32 {
+    let write = args.iter().any(|a| a == "--write");
+    let path = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from).unwrap_or_else(paths::config);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("fract: {}: {e}", path.display());
+            return 1;
+        }
+    };
+    let t = match tidy(&text, keyboard_layout(), &app_name) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("fract: {}: {e}", path.display());
+            return 1;
+        }
+    };
+    for note in &t.notes {
+        eprintln!("note: {note}");
+    }
+    if !write {
+        print!("{}", t.text);
+        eprintln!(
+            "{} lines, from {}; replace the file with: fract tidy-config --write",
+            t.text.lines().count(),
+            text.lines().count()
+        );
+        return 0;
+    }
+    if t.text == text {
+        eprintln!("{} is short already", path.display());
+        return 0;
+    }
+    let backup = PathBuf::from(format!("{}.bak", path.display()));
+    if let Err(e) = std::fs::copy(&path, &backup).and_then(|_| std::fs::write(&path, &t.text)) {
+        eprintln!("fract: {}: {e}", path.display());
+        return 1;
+    }
+    eprintln!(
+        "wrote {} ({} lines, from {}); the old file is {} (comments are not carried over)",
+        path.display(),
+        t.text.lines().count(),
+        text.lines().count(),
+        backup.display()
+    );
+    0
 }
 
 /// The AeroSpace config: `given`, else the places AeroSpace reads.
@@ -307,7 +405,7 @@ pub fn first_run_import(target: &std::path::Path) -> Option<String> {
         return None;
     }
     let (path, text) = aerospace_config(None)?;
-    let (out, notes) = match import_aerospace(&text) {
+    let (out, notes) = match convert(&text) {
         Ok(converted) => converted,
         Err(e) => return Some(format!("AeroSpace config {} not imported: {e}", path.display())),
     };
@@ -317,7 +415,7 @@ pub fn first_run_import(target: &std::path::Path) -> Option<String> {
         path.display()
     );
     for note in &notes {
-        file.push_str(&format!("# Left out: {note}\n"));
+        file.push_str(&format!("# {note}\n"));
     }
     file.push_str(&out);
     if let Some(dir) = target.parent() {

@@ -1,9 +1,25 @@
-# Fract's built-in configuration. The syntax follows AeroSpace's.
+# Fract's built-in configuration.
 #
 # Put your own settings in ~/.config/fract/fract.toml; settings you leave out
-# keep the values below. A [mode] table in your file replaces all the binding
-# modes below, so copy the bindings you want to keep. To start from an
-# AeroSpace config: fract import-aerospace > ~/.config/fract/fract.toml
+# keep the values below, so your file holds only what you change. Besides
+# AeroSpace's syntax, Fract reads a short form:
+#
+#   keyboard = "colemak"
+#   gaps = 8
+#
+#   [workspaces]
+#   keys = "1-9 a-z"          # alt-<key> shows it, alt-shift-<key> sends the window
+#
+#   [apps]                    # bundle id or app name = workspace, "float" or "tile"
+#   Ghostty = 1
+#   "com.apple.finder" = "float"
+#   "us.zoom.xos" = { float = true, tile-title = "^Zoom Meeting$" }
+#
+#   [keys]                    # added to the bindings below; [] removes one
+#   alt-enter = "exec-and-forget open -na Ghostty"
+#
+# To start from an AeroSpace config: fract import-aerospace > ~/.config/fract/fract.toml
+# To shorten a long config: fract tidy-config --write
 config-version = 1
 
 # Manage windows as soon as the daemon starts. Off by default; turn it on for
@@ -19,11 +35,13 @@ exec-from-command-line = false
 # them from any program that talks to Fract.
 command-line-titles = true
 
-# How binding names map to keys: "qwerty" (US key positions) or "colemak"
-# (letters as typed on Colemak, like AeroSpace's colemak preset). With
-# "colemak" and no [mode] tables of your own, the direction keys below are
-# h n e i instead of h j k l: the same places on the keyboard.
-key-mapping.preset = "qwerty"
+# How binding names map to keys: "qwerty" (US key positions), "colemak"
+# (letters as typed on Colemak, like AeroSpace's colemak preset), or "auto":
+# the keyboard layout macOS uses, read whenever the config loads. With
+# Colemak and no [mode] tables of your own, the direction keys below are
+# h n e i instead of h j k l: the same places on the keyboard. AeroSpace's
+# key-mapping.preset is the same setting.
+keyboard = "auto"
 
 # "tiles" or "accordion"; orientation "auto" is horizontal on a wide screen.
 default-root-container-layout = "tiles"
@@ -86,3 +104,26 @@ alt-shift-h = ["join-with left", "mode main"]
 alt-shift-j = ["join-with down", "mode main"]
 alt-shift-k = ["join-with up", "mode main"]
 alt-shift-l = ["join-with right", "mode main"]
+
+# Window rules, one line per app (bundle id or name). Entries in your [apps]
+# table add to these: "com.apple.calculator" = "tile" undoes one.
+[apps]
+# Small Apple utilities float.
+"com.apple.calculator" = "float"
+"com.apple.systempreferences" = "float"
+"com.apple.Stickies" = "float"
+"com.apple.FaceTime" = "float"
+"com.apple.PhotoBooth" = "float"
+"com.apple.QuickTimePlayerX" = "float"
+"com.apple.ScreenSharing" = "float"
+"com.apple.ScreenContinuity" = "float"
+"com.apple.screenshot.launcher" = "float"
+"com.apple.archiveutility" = "float"
+# Browsers: sign-in, sign-up and consent windows float; the rest tile.
+"com.apple.Safari" = { float-title = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent' }
+"com.google.Chrome" = { float-title = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent' }
+"com.microsoft.edgemac" = { float-title = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent' }
+"org.mozilla.firefox" = { float-title = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent' }
+"com.brave.Browser" = { float-title = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent' }
+"company.thebrowser.Browser" = { float-title = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent' }
+"com.vivaldi.Vivaldi" = { float-title = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent' }

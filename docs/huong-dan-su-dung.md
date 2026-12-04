@@ -72,8 +72,9 @@ fract ping
 ### 2.4. Đang dùng AeroSpace? Không cần làm gì thêm
 
 Lần mở đầu tiên, nếu bạn chưa có file cấu hình của Fract mà có `~/.aerospace.toml`, Fract **tự chuyển** file đó
-sang `~/.config/fract/fract.toml`: phím tắt, Colemak, luật cho từng ứng dụng, khoảng trống giữa cửa sổ. Những dòng
-Fract không hiểu được ghi thành chú thích ở đầu file để bạn xem.
+sang `~/.config/fract/fract.toml`: phím tắt, Colemak, luật cho từng ứng dụng, khoảng trống giữa cửa sổ. File mới
+được viết gọn (xem mục 6): chỉ những gì khác mặc định, mỗi ứng dụng một dòng. Những dòng Fract không hiểu được ghi
+thành chú thích ở đầu file để bạn xem.
 
 ### 2.5. Tắt AeroSpace trước
 
@@ -97,8 +98,9 @@ Muốn tắt hẳn Fract: chọn **Quit Fract**, hoặc `fract quit`.
 
 Phím `alt` chính là phím **Option (⌥)** trên Mac. Dưới đây là các phím tắt mặc định.
 
-Gõ Colemak? Thêm **một dòng** vào file cấu hình là xong: `key-mapping.preset = "colemak"`. Bốn phím hướng `h j k l`
-khi đó thành `h n e i`, nằm đúng chỗ cũ trên bàn phím.
+Gõ Colemak? Không cần làm gì: Fract đọc kiểu bàn phím macOS đang dùng (`keyboard = "auto"`, mặc định). Bốn phím
+hướng `h j k l` khi đó thành `h n e i`, nằm đúng chỗ cũ trên bàn phím. Muốn cố định thì ghi `keyboard = "colemak"`
+hoặc `keyboard = "qwerty"` vào file cấu hình.
 
 ### 4.1. Đi lại giữa các cửa sổ
 
@@ -178,6 +180,17 @@ còn lại Fract tự lấy từ cấu hình có sẵn ([config/default-config.t
 fract import-aerospace > ~/.config/fract/fract.toml
 ```
 
+File tạo ra đã ở dạng gọn. Nếu file của bạn còn viết theo kiểu AeroSpace (dài, mỗi phím một dòng, mỗi luật một khối),
+lệnh sau in ra bản gọn để bạn xem trước:
+
+```sh
+fract tidy-config
+```
+
+Thấy ổn thì ghi đè bằng `fract tidy-config --write`. File cũ được giữ lại thành `fract.toml.bak`. Fract kiểm tra để
+bản gọn có đúng các phím tắt và cài đặt như cũ, và báo cửa sổ nào sẽ được đặt khác đi. Chú thích trong file cũ không
+được chép sang.
+
 Lưu file xong là Fract **tự đọc lại**, không cần khởi động lại. Muốn đọc lại bằng tay: chọn **Reload config** trên
 thanh menu, hoặc `fract reload-config`. Chọn **Open config** để mở file.
 
@@ -192,31 +205,40 @@ start-enabled = true
 **Chừa khoảng trống giữa các cửa sổ** (đơn vị là điểm ảnh). Giống như để khe hở giữa các quyển vở cho dễ nhìn:
 
 ```toml
-[gaps]
-inner.horizontal = 8
-inner.vertical = 8
-outer.left = 8
-outer.right = 8
-outer.top = 8
-outer.bottom = 8
+gaps = 8
 ```
 
-**Thêm hoặc đổi phím tắt.** Lưu ý: nếu bạn viết bảng `[mode.main.binding]`, nó **thay toàn bộ** phím tắt mặc định,
-nên hãy chép những phím muốn giữ từ cấu hình có sẵn vào:
+Muốn mỗi phía một khác thì dùng bảng `[gaps]` như AeroSpace (`inner.horizontal`, `outer.top`…).
+
+**Một bàn cho mỗi phím.** Một dòng thay cho cả trăm phím tắt: `alt-a` sang bàn A, `alt-shift-a` đưa cửa sổ sang bàn
+A, tương tự cho các phím còn lại. Phím đã có việc khác (như bốn phím hướng) được giữ nguyên:
 
 ```toml
-[mode.main.binding]
-alt-h = "focus left"
-alt-l = "focus right"
-alt-1 = "workspace 1"
+[workspaces]
+keys = "1-9 a-z"
+```
+
+**Thêm hoặc đổi phím tắt.** Bảng `[keys]` thêm vào phím tắt mặc định, phím trùng thì thay. Ghi `[]` để bỏ một phím
+mặc định:
+
+```toml
+[keys]
 alt-enter = "exec-and-forget open -na Terminal"
 alt-f = "fullscreen toggle"
+alt-comma = []
+
+# Thêm phím cho chế độ service.
+[keys.service]
+up = "volume up"
 ```
 
-**Bàn phím Colemak:**
+Bảng `[mode.main.binding]` kiểu AeroSpace vẫn dùng được, nhưng nó **thay toàn bộ** phím tắt mặc định, nên phải chép
+những phím muốn giữ vào.
+
+**Cố định kiểu bàn phím** (mặc định Fract theo macOS):
 
 ```toml
-key-mapping.preset = "colemak"
+keyboard = "colemak"
 ```
 
 **Một ứng dụng nhận hết phím, Fract không chen vào** (hữu ích cho game, máy ảo):
@@ -247,28 +269,38 @@ menu-bar = false
 
 ### 6.3. Luật cho từng ứng dụng
 
-Luật giống như dặn người bạn: "hễ thấy vở Toán thì để lên bàn 1". Mỗi luật là một khối `[[on-window-detected]]`.
-Luật được xét từ trên xuống, luật nào khớp trước thì dùng luật đó.
+Luật giống như dặn người bạn: "hễ thấy vở Toán thì để lên bàn 1". Mỗi ứng dụng một dòng trong bảng `[apps]`: bên
+trái là `bundle id` hoặc tên ứng dụng, bên phải là số bàn, `"float"` (nổi) hoặc `"tile"` (xếp ô).
 
-Muốn biết `app-id` của một ứng dụng, gõ `fract list-apps` và xem cột `BUNDLE`.
+Muốn biết `bundle id` của một ứng dụng, gõ `fract list-apps` và xem cột `BUNDLE`.
 
 ```toml
-# Mọi cửa sổ của Calculator đều nổi.
-[[on-window-detected]]
-if.app-id = "com.apple.calculator"
-run = "layout floating"
-
+[apps]
 # Slack luôn nằm ở bàn 3.
-[[on-window-detected]]
-if.app-id = "com.tinyspeck.slackmacgap"
-run = "move-node-to-workspace 3"
-
-# Cửa sổ đăng nhập của Chrome nổi, các cửa sổ khác xếp ô.
-[[on-window-detected]]
-if.app-id = "com.google.Chrome"
-if.window-title-regex-substring = "(?i)sign ?in|log ?in"
-run = "layout floating"
+"com.tinyspeck.slackmacgap" = 3
+# Ghostty ở bàn 1 (ghi tên ứng dụng cũng được, không phân biệt hoa thường).
+Ghostty = 1
+# Mọi cửa sổ của Finder đều nổi.
+"com.apple.finder" = "float"
+# Zoom: cửa sổ họp xếp ô, các cửa sổ nhỏ khác nổi.
+"us.zoom.xos" = { float = true, tile-title = "^Zoom Meeting$" }
+# Thunderbird: cửa sổ đầu tiên xếp ô, các cửa sổ mở thêm (soạn thư, lịch) nổi.
+"org.mozilla.thunderbirdbeta" = { float-extra-windows = true }
 ```
+
+Bảng có các ô: `workspace` (bàn), `float` (`true` là nổi, `false` là xếp ô), `float-title` và `tile-title` (biểu thức
+chính quy so với tên cửa sổ), `float-extra-windows`. Luật theo tên cửa sổ thắng `float`.
+
+Thường bạn **không cần** ghi số bàn. Cửa sổ mới luôn mở ở bàn bạn đang đứng: đang ở bàn T bấm Cmd+N trong Ghostty
+thì cửa sổ mới nằm ở bàn T. Mở lại một ứng dụng đã tắt thì nó về bàn bạn dùng nó lần cuối, Fract tự nhớ. Số bàn
+trong `[apps]` chỉ dùng cho lần đầu Fract gặp ứng dụng đó.
+
+Có sẵn trong Fract, không cần ghi: Calculator, System Settings, FaceTime và vài tiện ích nhỏ của Apple luôn nổi; cửa
+sổ đăng nhập, đăng ký của Safari, Chrome, Edge, Firefox, Brave, Arc, Vivaldi luôn nổi. Ghi một dòng cho cùng ứng dụng
+để đổi, ví dụ `"com.apple.calculator" = "tile"`.
+
+Khối `[[on-window-detected]]` kiểu AeroSpace vẫn dùng được. Các khối này được xét sau bảng `[apps]`, từ trên xuống,
+khối nào khớp trước thì dùng khối đó.
 
 Trình duyệt thường đặt tên cửa sổ mới là "Untitled" rồi mới đổi tên thật. Fract chờ tối đa 1,5 giây để có tên thật
 rồi mới xét luật, nên luật theo tên cửa sổ vẫn dùng được.

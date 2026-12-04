@@ -9,6 +9,20 @@ fract import-aerospace > ~/.config/fract/fract.toml
 The command prints the converted config to standard output, and each setting it left out, with the reason, to
 standard error. The converted file always loads; the importer checks that before printing.
 
+The result is in Fract's short form: only what differs from the built-in config, `alt-<key>` and `alt-shift-<key>`
+workspace bindings as one `[workspaces] keys = "1-9 a-z"` line, and one `[apps]` line per app instead of a rule block
+(see the [README](../README.md#configure)). An AeroSpace config of about 340 lines becomes about 35. The importer
+loads the short form and compares it with the long one: the settings and key bindings must come out the same. Where
+the window rules differ, a note says which window goes elsewhere. The usual case is an app with a title rule and a
+workspace rule: AeroSpace stops at the first rule that matches, so a sign-in popup that floats stays on the current
+workspace. The parts of an `[apps]` entry add up, so the popup floats on the app's workspace. When rules cannot be
+written as `[apps]` lines (a rule that matches no app, or matches apps by a pattern), they stay as
+`[[on-window-detected]]` blocks.
+
+A config already in AeroSpace's syntax shortens the same way: `fract tidy-config` prints the short form, and
+`fract tidy-config --write` replaces the file, keeping the old one as `fract.toml.bak`. Comments are not carried
+over.
+
 You rarely need to run it: when Fract starts with no config file of its own and finds `~/.aerospace.toml` (or
 `~/.config/aerospace/aerospace.toml`), it writes the converted config to `~/.config/fract/fract.toml` itself, with
 the left-out settings as comments at the top. A changed config reaches open windows too: when a reload changes
@@ -35,7 +49,9 @@ When `start-at-login = true`, the note suggests `start-enabled = true` in the ne
 ## What carries over unchanged
 
 - `[mode.<name>.binding]` tables, including binding modes such as `service`, and lists of commands per key.
-- `key-mapping.preset` (`qwerty` or `colemak`).
+- `key-mapping.preset` (`qwerty` or `colemak`), also written `keyboard = "colemak"`. With neither, Fract follows the
+  keyboard layout macOS uses; the importer writes `keyboard = "qwerty"` when the AeroSpace config has no preset, as
+  AeroSpace reads binding names as US key positions.
 - `[gaps]` with `inner.horizontal`, `inner.vertical` and `outer.left`, `outer.right`, `outer.top`, `outer.bottom`
   (single numbers only; for a per-monitor list the importer keeps the last entry).
 - `accordion-padding`, `default-root-container-layout`, `default-root-container-orientation`.
@@ -72,8 +88,15 @@ When `start-at-login = true`, the note suggests `start-enabled = true` in the ne
 Fract additions:
 
 - `lalt`, `ralt` and the other left or right modifiers in binding names.
-- `key-mapping.preset = "colemak"` alone also moves the built-in direction keys to `h n e i`, as long as the config
-  has no `[mode]` tables of its own.
+- The short form: `keyboard`, `gaps = <n>`, `[workspaces]`, `[apps]` and `[keys]` (see the
+  [README](../README.md#configure)), and `fract tidy-config`.
+- Built-in window rules: small Apple utilities float, and browsers' sign-in, sign-up and consent windows float.
+- New windows open on the focused workspace, and an app you launch opens on the workspace where you last used it
+  (Fract remembers each app's workspace in its hints file). A rule that sends an app to a workspace counts only the
+  first time Fract sees the app; a rule that picks windows by title still places them. AeroSpace moves every new
+  window by its rules, so Cmd-N in a terminal you moved elsewhere opened the new window on the rule's workspace.
+- A Colemak keyboard (set in macOS, or `keyboard = "colemak"`) also moves the built-in direction keys to `h n e i`,
+  as long as the config has no `[mode]` tables of its own.
 - Built-in `alt-period` and `alt-shift-period` focus the next monitor and send the window there.
 - Opening Fract.app from the Finder or Launchpad starts the daemon; `fract` typed in a terminal prints its help.
 - `sticky` and `scratchpad` commands; `resize width 50%` and `resize smart +10%`.
@@ -98,33 +121,31 @@ AeroSpace runs `on-window-detected` the moment a window appears. Browsers name a
 and set the real title a few hundred milliseconds later, so a title rule never matches, and AeroSpace users float every
 browser window and tile it back from a script once the title arrives.
 
-Fract waits instead. When an app has a rule with both `if.app-id` and `if.window-title-regex-substring`, a new window of
-that app whose title is empty or starts with "Untitled" waits up to 1.5 seconds for its title before the rules run. It
-joins no layout while it waits, so the workspace never splits and closes up again.
+Fract waits instead. When an app has a title rule (an `[apps]` entry with `float-title` or `tile-title`, or a
+`[[on-window-detected]]` rule with both `if.app-id` and `if.window-title-regex-substring`), a new window of that app
+whose title is empty or starts with "Untitled" waits up to 1.5 seconds for its title before the rules run. It joins no
+layout while it waits, so the workspace never splits and closes up again.
 
-Replacements for the four script rules in the owner's AeroSpace config:
+Browsers' sign-in popups float without any rule: the built-in config has one for Safari, Chrome, Edge, Firefox,
+Brave, Arc and Vivaldi. Replacements for the other script rules in the owner's AeroSpace config:
 
 ```toml
-# Browser sign-in popups float; every other browser window tiles.
-[[on-window-detected]]
-if.app-id = 'com.microsoft.edgemac'
-if.window-title-regex-substring = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent'
-run = 'layout floating'
-
-[[on-window-detected]]
-if.app-id = 'com.google.Chrome'
-if.window-title-regex-substring = '(?i)sign ?in|sign ?up|log ?in|authori[sz]|authenticat|oauth|consent'
-run = 'layout floating'
-
+[apps]
 # Thunderbird: the first window (mail) tiles; event, reminder, compose and
 # settings windows, which open while it is there, float.
+"org.mozilla.thunderbirdbeta" = { float-extra-windows = true }
+# Zoom: the main window and the meeting tile; toolbars, chat, settings float.
+"us.zoom.xos" = { float = true, tile-title = "^(Zoom Workplace|Zoom Meeting|Zoom Webinar)$" }
+```
+
+The same in AeroSpace's syntax, where rules are checked in order and the first match wins:
+
+```toml
 [[on-window-detected]]
 if.app-id = 'org.mozilla.thunderbirdbeta'
 if.app-has-other-windows = true
 run = 'layout floating'
 
-# Zoom: the main window and the meeting tile; toolbars, chat, settings float.
-# Rules are checked in order and the first match wins.
 [[on-window-detected]]
 if.app-id = 'us.zoom.xos'
 if.window-title-regex-substring = '^(Zoom Workplace|Zoom Meeting|Zoom Webinar)$'

@@ -205,7 +205,10 @@ impl Reactor {
                     repair = true;
                 }
             }
-            Input::AppLaunched(info) => self.launched(info, &mut fx),
+            Input::AppLaunched(info) => {
+                self.tiling.app_launched(info.pid, now);
+                self.launched(info, &mut fx)
+            }
             Input::AppActivated(pid) => {
                 self.model.frontmost = Some(pid);
                 let info = self.dormant.get(&pid).or_else(|| self.model.apps.get(&pid).map(|a| &a.info));
@@ -270,6 +273,7 @@ impl Reactor {
             let mut changed = self.tiling.expire_focus(&self.model, now, &mut fx);
             self.tiling.mac_focus_before = focus_before.0;
             changed |= self.tiling.sync(&mut self.model);
+            fx.extend(self.tiling.take_notes().into_iter().map(Effect::Log));
             // Before follow_focus: macOS's own reaction to a close is ignored.
             changed |= self.tiling.after_close(&self.model, now, &mut fx);
             changed |= self.tiling.follow_focus(&self.model, focus_before.0, &mut fx);
@@ -1525,6 +1529,44 @@ mod tests {
     }
 
     #[test]
+    fn a_late_focus_from_before_a_switch_does_not_pull_the_old_workspace_back() {
+        let mut r = tiling();
+        with_second_app_on_workspace_2(&mut r);
+        let t = |ms| Instant::now() + std::time::Duration::from_millis(ms);
+        let app2 = |r: &mut Reactor, natives: &[u32], focused: u32, at| {
+            let windows = natives.iter().map(|n| WindowInfo { frame: Some(SCREEN), ..win(*n) }).collect();
+            r.handle_at(
+                Input::Snapshot {
+                    pid: 2,
+                    result: Ok(AppSnapshot { windows, focused: Some(focused), ..Default::default() }),
+                },
+                at,
+            )
+        };
+        r.handle_at(Input::AppActivated(2), t(1000));
+        r.handle_at(Input::Tick, t(1150));
+        app2(&mut r, &[20, 21], 21, t(1200));
+        assert_eq!(r.tiling.focused_workspace, "2");
+        // Window 21 closes: Fract asks app 2 to focus window 20.
+        let fx = app2(&mut r, &[20], 20, t(2000));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Focus { pid: 2, .. })), "{fx:?}");
+        // Before app 2 has done so, the owner switches to workspace 1, and app 1 takes focus.
+        let (result, _) = r.run_at(&crate::command::parse("workspace 1").unwrap(), t(2100));
+        result.unwrap();
+        r.handle_at(Input::AppActivated(1), t(2150));
+        // Then app 2 carries out the older request and comes to the front.
+        let fx = r.handle_at(Input::AppActivated(2), t(2250));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Focus { pid: 1, .. })), "focus goes back to app 1: {fx:?}");
+        r.handle_at(Input::Tick, t(2400));
+        assert_eq!(r.tiling.focused_workspace, "1", "the late focus is not the owner's choice");
+        // A later Command-Tab to app 2 still shows its workspace.
+        r.handle_at(Input::AppActivated(1), t(2450));
+        r.handle_at(Input::AppActivated(2), t(4000));
+        r.handle_at(Input::Tick, t(4150));
+        assert_eq!(r.tiling.focused_workspace, "2");
+    }
+
+    #[test]
     fn a_quit_reported_after_the_next_apps_activation_still_counts_as_a_close() {
         let mut r = tiling();
         with_second_app_on_workspace_2(&mut r);
@@ -1620,6 +1662,51 @@ mod tests {
     }
 
     #[test]
+    fn new_windows_open_where_you_are_and_launched_apps_where_they_were() {
+        let mut r = tiling();
+        r.set_config(
+            Config::parse(
+                "[apps]\n'com.example.app1' = 5\n'com.example.app2' = 6\n\
+                 [[on-window-detected]]\nif.window-title-regex-substring = 'window 14'\nrun = 'move-node-to-workspace 8'\n",
+            )
+            .unwrap(),
+        );
+        let frame = |n| (n, Rect::new(0.0, 0.0, 600.0, 800.0));
+        let ws_of = |r: &Reactor, pid, n| r.tiling.workspace_of(r.model.by_native[&(pid, n)]).map(String::from);
+        // App 1 runs: its new windows (Cmd-N) open where you are, whatever
+        // its workspace rule says.
+        snap_frames(&mut r, &[frame(10), frame(11), frame(12)], 12);
+        assert_eq!(ws_of(&r, 1, 12).as_deref(), Some("1"));
+        cmd(&mut r, "workspace 3");
+        snap_frames(&mut r, &[frame(10), frame(11), frame(12), frame(13)], 13);
+        assert_eq!(ws_of(&r, 1, 13).as_deref(), Some("3"));
+        // A rule that picks a window by title still places it.
+        snap_frames(&mut r, &[frame(10), frame(11), frame(12), frame(13), frame(14)], 14);
+        assert_eq!(ws_of(&r, 1, 14).as_deref(), Some("8"));
+
+        // App 2 launches for the first time: its rule places it.
+        let launch = |r: &mut Reactor, pid: i32, natives: &[u32]| {
+            let info = AppInfo { bundle_id: Some("com.example.app2".into()), ..app(pid, AppPolicy::Regular) };
+            r.handle(Input::AppLaunched(info));
+            let windows = natives.iter().map(|n| WindowInfo { frame: Some(SCREEN), ..win(*n) }).collect();
+            r.handle(Input::Snapshot { pid, result: Ok(AppSnapshot { windows, ..Default::default() }) });
+        };
+        launch(&mut r, 2, &[20]);
+        assert_eq!(ws_of(&r, 2, 20).as_deref(), Some("6"));
+        // Moved to 4 and quit, it comes back on 4: Fract remembers.
+        let id = r.model.by_native[&(2, 20)];
+        r.run_on(&crate::command::parse("move-node-to-workspace 4").unwrap(), Instant::now(), Some(id)).0.unwrap();
+        r.handle(Input::Tick);
+        assert_eq!(r.tiling.hint_store.apps.get("com.example.app2").map(String::as_str), Some("4"));
+        r.handle(Input::AppTerminated(2));
+        launch(&mut r, 3, &[30]);
+        assert_eq!(ws_of(&r, 3, 30).as_deref(), Some("4"));
+        // Its next window opens where you are.
+        launch(&mut r, 3, &[30, 31]);
+        assert_eq!(ws_of(&r, 3, 31).as_deref(), Some(r.tiling.focused_workspace.as_str()));
+    }
+
+    #[test]
     fn a_reloaded_rule_reaches_windows_already_open() {
         let mut r = tiling();
         let left = Rect::new(0.0, 0.0, 600.0, 800.0);
@@ -1683,6 +1770,8 @@ mod tests {
         let id = r.model.by_native[&(1, 12)];
         assert_eq!(r.model.windows[&id].effective_class(), Class::Float);
         assert!(writes(&fx).iter().all(|(n, _)| *n == 12 || *n == 0), "{fx:?}");
+        let note = format!("window {} of app1: Float by on-window-detected[0]", id.0);
+        assert!(fx.contains(&Effect::Log(note)), "the log says what the rule did: {fx:?}");
         // A normal page that never gets a title in time is tiled after the wait.
         snap_titled(&mut r, vec![untitled(13)], at_ms(300));
         assert_eq!(tiled(&r).len(), 2);
