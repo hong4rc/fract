@@ -104,7 +104,7 @@ alt-comma = []
 - New windows open on the workspace you are on (Cmd-N in a terminal opens beside it). An app you launch goes back to
   the workspace where you last used it, which Fract remembers by itself, so most setups need no `workspace` at all: an
   `[apps]` workspace only counts the first time Fract sees the app. A rule that picks windows by title still places
-  them.
+  them. Floating apps (Finder, System Settings) always open where you are.
 - Built in: small Apple utilities (Calculator, System Settings, FaceTime and a few more) float, and browsers' sign-in,
   sign-up and consent windows float. An entry of your own for the same app overrides it.
 - `[keys.service]` adds to the service mode the same way.

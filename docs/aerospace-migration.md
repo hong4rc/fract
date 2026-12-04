@@ -92,7 +92,7 @@ Fract additions:
   [README](../README.md#configure)), and `fract tidy-config`.
 - Built-in window rules: small Apple utilities float, and browsers' sign-in, sign-up and consent windows float.
 - New windows open on the focused workspace, and an app you launch opens on the workspace where you last used it
-  (Fract remembers each app's workspace in its hints file). A rule that sends an app to a workspace counts only the
+  (Fract remembers each app's workspace in its hints file; floating apps such as Finder open where you are). A rule that sends an app to a workspace counts only the
   first time Fract sees the app; a rule that picks windows by title still places them. AeroSpace moves every new
   window by its rules, so Cmd-N in a terminal you moved elsewhere opened the new window on the rule's workspace.
 - A Colemak keyboard (set in macOS, or `keyboard = "colemak"`) also moves the built-in direction keys to `h n e i`,

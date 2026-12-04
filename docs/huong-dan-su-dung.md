@@ -293,7 +293,8 @@ chính quy so với tên cửa sổ), `float-extra-windows`. Luật theo tên c�
 
 Thường bạn **không cần** ghi số bàn. Cửa sổ mới luôn mở ở bàn bạn đang đứng: đang ở bàn T bấm Cmd+N trong Ghostty
 thì cửa sổ mới nằm ở bàn T. Mở lại một ứng dụng đã tắt thì nó về bàn bạn dùng nó lần cuối, Fract tự nhớ. Số bàn
-trong `[apps]` chỉ dùng cho lần đầu Fract gặp ứng dụng đó.
+trong `[apps]` chỉ dùng cho lần đầu Fract gặp ứng dụng đó. Ứng dụng nổi (Finder, System Settings) thì luôn mở ở
+bàn bạn đang đứng.
 
 Có sẵn trong Fract, không cần ghi: Calculator, System Settings, FaceTime và vài tiện ích nhỏ của Apple luôn nổi; cửa
 sổ đăng nhập, đăng ký của Safari, Chrome, Edge, Firefox, Brave, Arc, Vivaldi luôn nổi. Ghi một dòng cho cùng ứng dụng

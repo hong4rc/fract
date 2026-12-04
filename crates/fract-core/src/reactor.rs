@@ -1704,6 +1704,15 @@ mod tests {
         // Its next window opens where you are.
         launch(&mut r, 3, &[30, 31]);
         assert_eq!(ws_of(&r, 3, 31).as_deref(), Some(r.tiling.focused_workspace.as_str()));
+
+        // A floating app has no remembered workspace: it opens where you are.
+        r.set_config(Config::parse("[apps]\n'com.example.app2' = 'float'\n").unwrap());
+        r.handle(Input::Tick);
+        assert_eq!(r.tiling.hint_store.apps.get("com.example.app2"), None);
+        r.tiling.hint_store.apps.insert("com.example.app2".into(), "4".into());
+        r.handle(Input::AppTerminated(3));
+        launch(&mut r, 4, &[40]);
+        assert_eq!(ws_of(&r, 4, 40).as_deref(), Some(r.tiling.focused_workspace.as_str()));
     }
 
     #[test]

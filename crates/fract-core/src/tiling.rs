@@ -831,7 +831,10 @@ impl Tiling {
         // used. A workspace rule counts only before Fract has seen the app,
         // except a rule that picks the window by its title.
         let launching = !at_start && !has_other && self.just_launched(pid);
-        let remembered = bundle.as_ref().and_then(|b| self.hint_store.apps.get(b)).cloned();
+        // A floating window (Finder, a utility) opens where you are: only
+        // tiled windows have a remembered workspace.
+        let floats = model.windows.get(&id).is_some_and(|w| w.effective_class() == Class::Float);
+        let remembered = bundle.as_ref().and_then(|b| self.hint_store.apps.get(b)).filter(|_| !floats).cloned();
         let hinted = || {
             let key = (bundle.clone()?, self.hint_store.title_hash(&title));
             self.session_hints.get(&key).cloned()
@@ -875,24 +878,32 @@ impl Tiling {
     }
 
     /// Remembers each app's workspace: the one of its most recently focused
-    /// window. Saved with the hints, so it lasts after the app quits and
-    /// after a restart.
+    /// tiled window. Saved with the hints, so it lasts after the app quits
+    /// and after a restart. An app whose windows all float has none: it
+    /// opens where you are.
     fn remember_apps(&mut self, model: &Model) {
         let mut chosen: HashMap<String, (usize, WindowId, String)> = HashMap::new();
+        let mut floating: HashSet<String> = HashSet::new();
         for (id, ws) in &self.home {
             if ws == SCRATCHPAD {
                 continue;
             }
-            let Some(bundle) =
-                model.windows.get(id).and_then(|w| model.apps.get(&w.pid)).and_then(|a| a.info.bundle_id.clone())
-            else {
+            let Some(w) = model.windows.get(id) else { continue };
+            let Some(bundle) = model.apps.get(&w.pid).and_then(|a| a.info.bundle_id.clone()) else {
                 continue;
             };
+            if w.effective_class() != Class::Tile {
+                floating.insert(bundle);
+                continue;
+            }
             let rank = self.history.iter().position(|h| h == id).unwrap_or(usize::MAX);
             let better = chosen.get(&bundle).is_none_or(|(r, other, _)| (rank, *id) < (*r, *other));
             if better {
                 chosen.insert(bundle, (rank, *id, ws.clone()));
             }
+        }
+        for bundle in floating.iter().filter(|b| !chosen.contains_key(*b)) {
+            self.hints_dirty |= self.hint_store.apps.remove(bundle).is_some();
         }
         for (bundle, (_, _, ws)) in chosen {
             if self.hint_store.apps.get(&bundle) != Some(&ws) {
