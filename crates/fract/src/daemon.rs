@@ -818,6 +818,12 @@ impl Daemon {
     }
 
     fn run_command(&mut self, command: &Command, issued: Instant, target: Option<WindowId>) -> Result<(), String> {
+        // One line per command, so the log shows what was asked before what
+        // happened. The program line of exec-and-forget is left out.
+        match command {
+            Command::ExecAndForget(_) => log!("command ExecAndForget"),
+            c => log!("command {c:?}"),
+        }
         if *command == Command::ReloadConfig {
             return self.reload_config();
         }
@@ -1035,6 +1041,7 @@ impl Daemon {
                 Effect::RunCommand(c) => self.queued.push(c),
                 Effect::WakeAfter(after) => self.wake_after(after),
                 Effect::Focus { pid, native_id } => self.send(pid, AppCommand::Focus(native_id)),
+                Effect::Raise { pid, native_id } => self.send(pid, AppCommand::Raise(native_id)),
                 Effect::RescanAll => {
                     for t in self.threads.values() {
                         t.send(AppCommand::Rescan);

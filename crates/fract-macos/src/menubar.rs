@@ -12,7 +12,8 @@
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
-use fract_core::tiling::MenuState;
+use fract_core::classify::Class;
+use fract_core::tiling::{FLOATING_MARK, MenuState, TILED_MARK};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -92,18 +93,6 @@ pub fn show(state: Option<MenuState>) {
     });
 }
 
-fn title(state: &MenuState) -> String {
-    let base = if !state.enabled {
-        "Fract off".to_string()
-    } else if state.mode == "main" {
-        state.workspace.clone()
-    } else {
-        format!("{} · {}", state.workspace, state.mode)
-    };
-    // A problem the owner should look at: the menu lists it.
-    if state.problems.is_empty() { base } else { format!("{base} !") }
-}
-
 fn entry(menu: &NSMenu, target: &MenuTarget, label: &str, command: &str, checked: bool, mtm: MainThreadMarker) {
     let item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -123,7 +112,7 @@ fn entry(menu: &NSMenu, target: &MenuTarget, label: &str, command: &str, checked
 
 fn update(item: &NSStatusItem, target: &MenuTarget, state: &MenuState, mtm: MainThreadMarker) {
     if let Some(button) = item.button(mtm) {
-        button.setTitle(&NSString::from_str(&title(state)));
+        button.setTitle(&NSString::from_str(&state.title()));
     }
     let menu = NSMenu::new(mtm);
     for problem in &state.problems {
@@ -142,6 +131,33 @@ fn update(item: &NSStatusItem, target: &MenuTarget, state: &MenuState, mtm: Main
         menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
     if state.enabled {
+        // What the mark after the workspace name means, and a way to switch it.
+        match state.window {
+            Some(Class::Tile) => {
+                entry(
+                    &menu,
+                    target,
+                    &format!("{TILED_MARK} Focused window is tiled: float it"),
+                    "layout floating",
+                    false,
+                    mtm,
+                );
+            }
+            Some(Class::Float) => {
+                entry(
+                    &menu,
+                    target,
+                    &format!("{FLOATING_MARK} Focused window floats: tile it"),
+                    "layout tiling",
+                    false,
+                    mtm,
+                );
+            }
+            _ => {}
+        }
+        if state.window.is_some() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
         for ws in &state.workspaces {
             let label = match ws.windows {
                 0 => format!("Workspace {}", ws.name),

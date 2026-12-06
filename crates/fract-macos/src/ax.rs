@@ -203,6 +203,12 @@ pub fn focus(app: &AXUIElement, win: &AXUIElement) -> AXError {
     [front, raise, main].into_iter().find(|e| *e != AXError::Success).unwrap_or(AXError::Success)
 }
 
+/// Brings the window above the others without focusing it or activating
+/// its app.
+pub fn raise(win: &AXUIElement) -> AXError {
+    perform(win, "AXRaise")
+}
+
 /// Presses the window's close button, as a click would.
 pub fn close(win: &AXUIElement) -> AXError {
     match attr(win, "AXCloseButton").ok().and_then(|b| b.downcast::<AXUIElement>().ok()) {

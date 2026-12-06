@@ -150,8 +150,9 @@ chế độ thường:
 
 ## 5. Thanh menu
 
-Trên thanh menu, Fract ghi tên bàn đang ngồi, hoặc chữ `Fract off` khi đang không xếp cửa sổ. Bấm vào để thấy danh sách bàn
-và số cửa sổ trên mỗi bàn.
+Trên thanh menu, Fract ghi tên bàn đang ngồi, hoặc chữ `Fract off` khi đang không xếp cửa sổ. Sau tên bàn là một ký hiệu
+cho cửa sổ đang focus: `⊞` là xếp ô, `❐` là nổi. Ví dụ `T ⊞` nghĩa là bạn đang ở bàn T và cửa sổ đang dùng được xếp ô.
+Bấm vào để thấy danh sách bàn và số cửa sổ trên mỗi bàn. Dòng đầu của menu đổi cửa sổ đang focus giữa xếp ô và nổi.
 
 Thanh menu quá đầy thì macOS giấu bớt biểu tượng sau nút `<<`. Menu mở từ đó có thể không tự đóng khi bấm ra ngoài;
 bấm Cmd-Tab hai lần để đóng. Giữ Cmd và kéo chữ của Fract sang phải để nó luôn hiện.

@@ -22,7 +22,9 @@ use fract_core::model::{AppInfo, AppSnapshot, Rect};
 use fract_core::reactor::{Input, ScanError};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use objc2_application_services::{AXObserver, AXUIElement};
-use objc2_core_foundation::{CFRetained, CFRunLoop, CFRunLoopRunResult, CFString, kCFRunLoopDefaultMode};
+use objc2_core_foundation::{
+    CFRetained, CFRunLoop, CFRunLoopRunResult, CFRunLoopSource, CFRunLoopSourceContext, CFString, kCFRunLoopDefaultMode,
+};
 use serde_json::Value;
 
 use crate::{ax, log};
@@ -82,6 +84,8 @@ pub enum Command {
         done: Option<Sender<bool>>,
     },
     Focus(u32),
+    /// Bring a window above the others without focusing it.
+    Raise(u32),
     Close(u32),
     /// Set a true-or-false attribute of a window (AXFullScreen, AXMinimized).
     SetFlag {
@@ -99,16 +103,56 @@ pub enum Command {
     Stop,
 }
 
-/// The run loop of an app thread, so other threads can wake it.
-struct RunLoopHandle(CFRetained<CFRunLoop>);
-// SAFETY: CFRunLoopStop and CFRunLoopWakeUp are documented as safe to call
-// from any thread; nothing else is called through this handle.
-unsafe impl Send for RunLoopHandle {}
-unsafe impl Sync for RunLoopHandle {}
+/// Wakes an app thread from other threads: a run-loop source on the
+/// thread's run loop. A signalled source stays signalled until the run loop
+/// handles it, so a command sent while the thread is busy (scanning, say)
+/// still ends its next wait at once. CFRunLoopStop alone was lost in that
+/// case, and the command waited for the next safety rescan, 5 seconds later.
+struct Waker {
+    run_loop: CFRetained<CFRunLoop>,
+    source: CFRetained<CFRunLoopSource>,
+}
+// SAFETY: CFRunLoopSourceSignal and CFRunLoopWakeUp are documented as safe to
+// call from any thread; nothing else is called through this handle.
+unsafe impl Send for Waker {}
+unsafe impl Sync for Waker {}
+
+/// The source's work: none. The thread reads its commands once the run loop
+/// returns.
+unsafe extern "C-unwind" fn on_wake(_info: *mut c_void) {}
+
+impl Waker {
+    /// Adds a waking source to the current thread's run loop.
+    fn install() -> Waker {
+        let mut context = CFRunLoopSourceContext {
+            version: 0,
+            info: std::ptr::null_mut(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(on_wake),
+        };
+        // SAFETY: the context is valid for the call, and CoreFoundation
+        // copies it.
+        let source = unsafe { CFRunLoopSource::new(None, 0, &mut context) }.expect("create a run-loop source");
+        let run_loop = CFRunLoop::current().expect("every thread has a run loop");
+        run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+        Waker { run_loop, source }
+    }
+
+    fn wake(&self) {
+        self.source.signal();
+        self.run_loop.wake_up();
+    }
+}
 
 pub struct AppThread {
     tx: Sender<Command>,
-    run_loop: RunLoopHandle,
+    waker: Waker,
 }
 
 impl AppThread {
@@ -118,20 +162,20 @@ impl AppThread {
         thread::Builder::new()
             .name(format!("app {} {}", info.pid, info.name))
             .spawn(move || {
-                let _ = loop_tx.send(RunLoopHandle(CFRunLoop::current().expect("every thread has a run loop")));
+                let waker = Waker::install();
+                let _ = loop_tx.send(Waker { run_loop: waker.run_loop.clone(), source: waker.source.clone() });
                 watch(info, sink, rx, safety_rescan);
             })
             .expect("spawn app thread");
-        let run_loop = loop_rx.recv().expect("app thread reports its run loop");
-        AppThread { tx, run_loop }
+        let waker = loop_rx.recv().expect("app thread reports its run loop");
+        AppThread { tx, waker }
     }
 
     /// Queues a command and wakes the thread. False when the thread is gone.
     pub fn send(&self, command: Command) -> bool {
         let sent = self.tx.send(command).is_ok();
         // Makes the thread's current (or next) run-loop wait return at once.
-        self.run_loop.0.stop();
-        self.run_loop.0.wake_up();
+        self.waker.wake();
         sent
     }
 }
@@ -161,6 +205,9 @@ struct Watcher {
     elements: HashMap<u32, CFRetained<AXUIElement>>,
     subscribed: HashSet<u32>,
     last_sent: Option<AppSnapshot>,
+    /// Windows whose last move failed and was logged; the same failure is
+    /// not logged again on every retry.
+    failed: HashSet<u32>,
 }
 
 fn watch(info: AppInfo, sink: Sink, rx: Receiver<Command>, safety_rescan: Duration) {
@@ -187,6 +234,7 @@ fn watch(info: AppInfo, sink: Sink, rx: Receiver<Command>, safety_rescan: Durati
         elements: HashMap::new(),
         subscribed: HashSet::new(),
         last_sent: None,
+        failed: HashSet::new(),
     };
     // A previous run died while this app's enhanced interface was off.
     if let Some(marker) = enhanced_marker(pid)
@@ -210,13 +258,32 @@ fn watch(info: AppInfo, sink: Sink, rx: Receiver<Command>, safety_rescan: Durati
             match rx.try_recv() {
                 Ok(Command::Rescan) => rescan = true,
                 Ok(Command::SetFrames { frames, issued, done }) => {
+                    if !w.know(frames.iter().map(|(id, _)| *id)) {
+                        return;
+                    }
                     let ok = w.set_frames(&frames, issued);
                     if let Some(done) = done {
                         let _ = done.send(ok);
                     }
                     rescan = true;
                 }
-                Ok(Command::Focus(native_id)) => w.focus(native_id),
+                Ok(Command::Focus(native_id)) => {
+                    if !w.know([native_id]) {
+                        return;
+                    }
+                    w.focus(native_id);
+                }
+                Ok(Command::Raise(native_id)) => {
+                    if !w.know([native_id]) {
+                        return;
+                    }
+                    if let Some(win) = w.elements.get(&native_id) {
+                        let err = ax::raise(win);
+                        if err != objc2_application_services::AXError::Success {
+                            log!("{} ({}): raising window {native_id}: {err:?}", w.name, w.pid);
+                        }
+                    }
+                }
                 Ok(Command::SetFlag { native_id, attribute, value }) => {
                     if let Some(win) = w.elements.get(&native_id) {
                         let err = ax::set_bool(win, &attribute, value);
@@ -245,6 +312,18 @@ fn watch(info: AppInfo, sink: Sink, rx: Receiver<Command>, safety_rescan: Durati
 }
 
 impl Watcher {
+    /// Makes sure the windows a command names are known, scanning again if
+    /// one is not. The last scan can miss windows that exist: while the
+    /// screen is locked macOS lists none, and a move asked for right after
+    /// unlocking would otherwise be dropped. Returns false when the app is
+    /// gone.
+    fn know(&mut self, ids: impl IntoIterator<Item = u32>) -> bool {
+        if ids.into_iter().all(|id| self.elements.contains_key(&id)) {
+            return true;
+        }
+        self.scan()
+    }
+
     /// Scans the app and reports the result if it differs from the last one.
     /// Returns false when the app is gone and the thread should end.
     fn scan(&mut self) -> bool {
@@ -299,7 +378,7 @@ impl Watcher {
     }
 
     /// Writes the frames; true when every write succeeded.
-    fn set_frames(&self, frames: &[(u32, Rect)], issued: Option<Instant>) -> bool {
+    fn set_frames(&mut self, frames: &[(u32, Rect)], issued: Option<Instant>) -> bool {
         let start = Instant::now();
         let mut all_ok = true;
         // Apps with "enhanced user interface" on (switched on by assistive
@@ -317,9 +396,13 @@ impl Watcher {
             match self.elements.get(native_id) {
                 Some(win) => {
                     let err = ax::set_frame(win, *frame);
-                    if err != objc2_application_services::AXError::Success {
+                    if err == objc2_application_services::AXError::Success {
+                        self.failed.remove(native_id);
+                    } else {
                         all_ok = false;
-                        log!("{} ({}): moving window {native_id} failed: {err:?}", self.name, self.pid);
+                        if self.failed.insert(*native_id) {
+                            log!("{} ({}): moving window {native_id} failed: {err:?}", self.name, self.pid);
+                        }
                     }
                 }
                 None => {
@@ -383,5 +466,47 @@ impl Watcher {
             None => error_line("the window was not in the app's last scan"),
         };
         let _ = reply.send(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one run-loop wait of up to 3 seconds on a new thread, after the
+    /// wake-up was already sent while the thread was busy, and returns how
+    /// long the wait took.
+    fn wait_after_early_wake(wake: impl FnOnce(&Waker)) -> Duration {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (go_tx, go_rx) = mpsc::sync_channel::<()>(1);
+        let worker = thread::spawn(move || {
+            let waker = Waker::install();
+            tx.send(Waker { run_loop: waker.run_loop.clone(), source: waker.source.clone() }).unwrap();
+            go_rx.recv().unwrap(); // busy until the wake-up was sent
+            let start = Instant::now();
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 3.0, true);
+            start.elapsed()
+        });
+        let waker = rx.recv().unwrap();
+        wake(&waker);
+        go_tx.send(()).unwrap();
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn a_wake_sent_while_the_thread_is_busy_is_not_lost() {
+        let took = wait_after_early_wake(Waker::wake);
+        assert!(took < Duration::from_millis(500), "the wait took {took:?}");
+    }
+
+    #[test]
+    fn stop_and_wake_up_alone_are_lost_while_the_thread_is_busy() {
+        // The old way: the wait ran to its end, as the 5-second delay seen
+        // when Edge closed a window.
+        let took = wait_after_early_wake(|w| {
+            w.run_loop.stop();
+            w.run_loop.wake_up();
+        });
+        assert!(took >= Duration::from_secs(2), "the wait took {took:?}");
     }
 }

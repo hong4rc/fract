@@ -145,6 +145,8 @@ pub struct Window {
     pub settled: bool,
     /// Set by `layout floating` or `layout tiling`; wins over `class`.
     pub forced: Option<Class>,
+    /// When Fract first saw the window.
+    pub first_seen: std::time::Instant,
 }
 
 impl Window {

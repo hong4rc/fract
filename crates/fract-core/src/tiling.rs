@@ -66,6 +66,38 @@ pub struct MenuState {
     pub workspaces: Vec<MenuWorkspace>,
     /// Problems the owner should know about (set by the reactor).
     pub problems: Vec<String>,
+    /// How the focused window is placed: `Tile` (in the layout) or `Float`;
+    /// `None` when the focused window is not one Fract places.
+    pub window: Option<Class>,
+}
+
+/// Shown after the workspace name for a tiled focused window.
+pub const TILED_MARK: &str = "⊞";
+/// Shown after the workspace name for a floating focused window.
+pub const FLOATING_MARK: &str = "❐";
+
+impl MenuState {
+    /// The menu bar text: the workspace, a mark for how the focused window is
+    /// placed, the binding mode when it is not the main one, and "!" when the
+    /// menu lists a problem.
+    pub fn title(&self) -> String {
+        if !self.enabled {
+            return if self.problems.is_empty() { "Fract off".into() } else { "Fract off !".into() };
+        }
+        let mut title = self.workspace.clone();
+        match self.window {
+            Some(Class::Tile) => title = format!("{title} {TILED_MARK}"),
+            Some(Class::Float) => title = format!("{title} {FLOATING_MARK}"),
+            _ => {}
+        }
+        if self.mode != "main" {
+            title = format!("{title} · {}", self.mode);
+        }
+        if !self.problems.is_empty() {
+            title.push_str(" !");
+        }
+        title
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -289,6 +321,10 @@ pub struct Tiling {
     pending_focus: Option<(Option<WindowId>, Instant)>,
     /// The window Fract last asked macOS to focus.
     requested: Option<WindowId>,
+    /// A workspace just shown with a tiled window focused: once macOS
+    /// confirms that focus, its floating windows are brought above the tiled
+    /// ones, or a full-size tiled window would hide them.
+    raise_floats: Option<String>,
     /// A focus request Fract replaced with a newer one, and when.
     superseded: Option<(WindowId, Instant)>,
     /// Fract chose "no window" on purpose (an empty workspace was shown):
@@ -394,6 +430,7 @@ impl Tiling {
             mode: "main".into(),
             pending_focus: None,
             requested: None,
+            raise_floats: None,
             superseded: None,
             empty_by_choice: None,
             mac_focus_before: None,
@@ -1106,6 +1143,7 @@ impl Tiling {
             return false;
         }
         self.pending_focus = None;
+        self.raise_floats = None;
         let focused = model.focused_window();
         // An empty workspace shown on purpose stays shown while macOS keeps
         // focus on the window it had (now parked): nothing changed.
@@ -1156,6 +1194,9 @@ impl Tiling {
                 return false; // a stale report from before the change Fract asked for
             }
             self.pending_focus = None;
+            if let Some(ws) = self.raise_floats.take() {
+                self.raise_floating(model, &ws, fx);
+            }
         }
         let hidden =
             self.home.get(&id).is_some_and(|ws| ws != SCRATCHPAD && !self.visible(ws) && !self.sticky.contains(&id));
@@ -1289,6 +1330,7 @@ impl Tiling {
     }
 
     fn focus(&mut self, model: &Model, id: Option<WindowId>, now: Instant, fx: &mut Vec<Effect>) {
+        self.raise_floats = None;
         if let Some(id) = id
             && let Some(w) = model.windows.get(&id)
         {
@@ -1612,7 +1654,7 @@ impl Tiling {
 
     // ---- views -------------------------------------------------------------
 
-    pub fn menu_state(&self) -> MenuState {
+    pub fn menu_state(&self, model: &Model) -> MenuState {
         let mut names: Vec<&String> = self.workspaces.keys().filter(|n| *n != SCRATCHPAD).collect();
         names.sort_by(|a, b| name_order(a, b));
         MenuState {
@@ -1632,6 +1674,21 @@ impl Tiling {
                 })
                 .collect(),
             problems: Vec::new(),
+            window: self.focused_placement(model),
+        }
+    }
+
+    /// Whether the focused window is tiled or floating, when Fract places it
+    /// on a shown workspace.
+    fn focused_placement(&self, model: &Model) -> Option<Class> {
+        let id = model.focused_window()?;
+        let ws = self.workspaces.get(self.home.get(&id)?)?;
+        if ws.layout.contains(id) {
+            Some(Class::Tile)
+        } else if ws.floating.contains(&id) {
+            Some(Class::Float)
+        } else {
+            None
         }
     }
 
@@ -1699,6 +1756,28 @@ impl Tiling {
         self.set_focused_workspace(ws, fx);
         let target = self.workspace_mut(ws).recent(false);
         self.focus(model, target, now, fx);
+        let w = &self.workspaces[ws];
+        if target.is_some_and(|t| w.layout.contains(t)) && !w.floating.is_empty() {
+            self.raise_floats = Some(ws.to_string());
+        }
+    }
+
+    /// Brings a workspace's floating windows above its tiled ones without
+    /// moving keyboard focus, the most recently used one on top.
+    fn raise_floating(&self, model: &Model, ws: &str, fx: &mut Vec<Effect>) {
+        let Some(w) = self.workspaces.get(ws) else { return };
+        let mut floats: Vec<WindowId> = w
+            .floating
+            .iter()
+            .copied()
+            .filter(|id| model.windows.get(id).is_some_and(|win| Tiling::movable(model, win)))
+            .collect();
+        // Least recent first, so the most recent ends up on top.
+        floats.sort_by_key(|id| std::cmp::Reverse(w.mru.iter().position(|m| m == id).unwrap_or(usize::MAX)));
+        for id in floats {
+            let win = &model.windows[&id];
+            fx.push(Effect::Raise { pid: win.pid, native_id: win.info.native_id });
+        }
     }
 
     fn resolve_workspace(&self, target: &WorkspaceTarget) -> Result<String, String> {
@@ -1805,7 +1884,8 @@ impl Tiling {
         } else {
             target.floating.push(id);
         }
-        target.mru.push(id);
+        // The window just sent there is the one to see when going there.
+        target.touch(id);
     }
 
     fn move_mouse(&self, target: MouseTarget, window: Option<Rect>, fx: &mut Vec<Effect>) {

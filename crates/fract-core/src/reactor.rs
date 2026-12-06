@@ -70,6 +70,8 @@ pub enum Effect {
     SetFrames { pid: i32, frames: Vec<(u32, Rect)> },
     /// Give a window keyboard focus and bring its app to the front.
     Focus { pid: i32, native_id: u32 },
+    /// Bring a window above the others without focusing it or its app.
+    Raise { pid: i32, native_id: u32 },
     /// Press a window's close button.
     Close { pid: i32, native_id: u32 },
     /// The key bindings to listen for; `None` stops listening.
@@ -119,6 +121,12 @@ pub struct Reactor {
     /// (a broken config, no key bindings, an automatic stop), by kind.
     problems: std::collections::BTreeMap<&'static str, String>,
 }
+
+/// The rule that floats a standard window without a fullscreen button.
+const FIXED_SIZE_RULE: &str = "fixed-size-window";
+
+/// How long a new window that looks fixed-size is judged again on every scan.
+const NEW_WINDOW_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// While the screen is locked, macOS answers every app's window list with
 /// nothing (measured on 27.2: all windows "closed" 16 ms after the login
@@ -223,7 +231,7 @@ impl Reactor {
                 }
             }
             Input::AppTerminated(pid) => self.terminated(pid, &mut fx),
-            Input::Snapshot { pid, result: Ok(snapshot) } => self.snapshot(pid, snapshot, &mut fx),
+            Input::Snapshot { pid, result: Ok(snapshot) } => self.snapshot(pid, snapshot, now, &mut fx),
             Input::Snapshot { pid, result: Err(ScanError::AppGone) } => self.terminated(pid, &mut fx),
             Input::Snapshot { pid, result: Err(ScanError::Timeout) } => {
                 if let Some(app) = self.model.apps.get_mut(&pid)
@@ -342,8 +350,11 @@ impl Reactor {
     /// Sends the menu bar its new state when it changed.
     fn update_menu(&mut self, fx: &mut Vec<Effect>) {
         let problems = self.problems();
-        let state =
-            self.tiling.config.menu_bar.then(|| crate::tiling::MenuState { problems, ..self.tiling.menu_state() });
+        let state = self
+            .tiling
+            .config
+            .menu_bar
+            .then(|| crate::tiling::MenuState { problems, ..self.tiling.menu_state(&self.model) });
         if self.last_menu.as_ref() != Some(&state) {
             self.last_menu = Some(state.clone());
             fx.push(Effect::MenuBar(state));
@@ -593,7 +604,7 @@ impl Reactor {
         fx.push(Effect::Publish(Event::AppTerminated { pid }));
     }
 
-    fn snapshot(&mut self, pid: i32, snap: AppSnapshot, fx: &mut Vec<Effect>) {
+    fn snapshot(&mut self, pid: i32, snap: AppSnapshot, now: Instant, fx: &mut Vec<Effect>) {
         let Some(app) = self.model.apps.get_mut(&pid) else { return }; // already quit
         let app_changed =
             app.state != AppState::Ready || app.hidden != snap.hidden || app.without_id != snap.without_id;
@@ -619,16 +630,25 @@ impl Reactor {
             }
             let facts =
                 Facts { info: &info, bundle_id: bundle_id.as_deref(), policy, focused: snap.focused == Some(native) };
-            let settles = |class: Class, info: &WindowInfo| class != Class::Ignore && !info.minimized && !hidden;
+            // A window found fixed-size while it is new may still be getting
+            // its title-bar buttons (Chromium browsers add them after the
+            // window appears): it is judged again until it is a few seconds old.
+            let settles = |class: Class, rule: &str, info: &WindowInfo, seen: Instant| {
+                let still_new = rule == FIXED_SIZE_RULE && now.saturating_duration_since(seen) < NEW_WINDOW_SETTLE;
+                class != Class::Ignore && !info.minimized && !hidden && !still_new
+            };
             if let Some(&id) = self.model.by_native.get(&(pid, native)) {
                 let window = self.model.windows.get_mut(&id).expect("index and windows agree");
                 let mut changed = window.info != info;
                 if !window.settled {
                     let (class, rule) = self.rules.classify(&facts);
                     changed |= class != window.class || rule != window.rule;
+                    if class != window.class {
+                        fx.push(Effect::Log(format!("window {} of {name}: now {class:?} by rule {rule}", id.0)));
+                    }
                     window.class = class;
                     window.rule = rule.to_string();
-                    window.settled = settles(class, &info);
+                    window.settled = settles(class, rule, &info, window.first_seen);
                 }
                 window.info = info;
                 if changed {
@@ -639,8 +659,9 @@ impl Reactor {
                 let (class, rule) = self.rules.classify(&facts);
                 let id = self.model.new_window_id();
                 fx.push(Effect::Log(format!("window {} of {name}: {class:?} by rule {rule}", id.0)));
-                let settled = settles(class, &info);
-                let window = Window { id, pid, info, class, rule: rule.to_string(), settled, forced: None };
+                let settled = settles(class, rule, &info, now);
+                let window =
+                    Window { id, pid, info, class, rule: rule.to_string(), settled, forced: None, first_seen: now };
                 self.model.by_native.insert((pid, native), id);
                 self.model.windows.insert(id, window);
                 let view = self.model.window_view(&self.model.windows[&id]);
@@ -1978,5 +1999,100 @@ mod tests {
         r.set_config(config);
         let line = r.answer(&Request::ListWindows).unwrap();
         assert!(!line.contains("window 1"), "{line}");
+    }
+
+    #[test]
+    fn a_window_sent_to_a_workspace_is_the_one_seen_there_and_floats_stay_on_top() {
+        let mut r = tiling();
+        let half = Rect::new(0.0, 0.0, 600.0, 800.0);
+        let all = [(10, half), (11, half), (12, half)];
+        // Workspace 2 gets its own tiled window, 12.
+        cmd(&mut r, "workspace 2");
+        snap_frames(&mut r, &all, 12);
+        assert_eq!(r.tiling.workspace_of(r.model.by_native[&(1, 12)]), Some("2"));
+        // Back on 1, window 11 is floated and sent to 2.
+        cmd(&mut r, "workspace 1");
+        snap_frames(&mut r, &all, 11);
+        cmd(&mut r, "layout floating");
+        cmd(&mut r, "move-node-to-workspace 2");
+        snap_frames(&mut r, &all, 10);
+        // Going to 2 shows the window just sent there, not 12.
+        let fx = cmd(&mut r, "workspace 2");
+        assert!(fx.contains(&Effect::Focus { pid: 1, native_id: 11 }), "{fx:?}");
+        snap_frames(&mut r, &all, 11);
+
+        // Later 12 is used, and the owner leaves and comes back: 12 gets
+        // focus, and once macOS confirms it, the floating 11 is raised above
+        // it without taking focus.
+        snap_frames(&mut r, &all, 12);
+        cmd(&mut r, "workspace 1");
+        snap_frames(&mut r, &all, 10);
+        let fx = cmd(&mut r, "workspace 2");
+        assert!(fx.contains(&Effect::Focus { pid: 1, native_id: 12 }), "{fx:?}");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Raise { .. })), "not before the focus is confirmed");
+        let fx = snap_frames(&mut r, &all, 12);
+        assert!(fx.contains(&Effect::Raise { pid: 1, native_id: 11 }), "{fx:?}");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Focus { .. })), "{fx:?}");
+        // Only once: clicking 12 again later raises nothing.
+        snap_frames(&mut r, &all, 11);
+        let fx = snap_frames(&mut r, &all, 12);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Raise { .. })), "{fx:?}");
+    }
+
+    #[test]
+    fn a_new_window_that_gets_its_fullscreen_button_late_is_tiled() {
+        let mut r = tiling();
+        let t0 = Instant::now();
+        let frame = Rect::new(0.0, 0.0, 600.0, 800.0);
+        let snap_with = |r: &mut Reactor, button: bool, at: Instant| {
+            let mut windows: Vec<WindowInfo> =
+                [10, 11].iter().map(|n| WindowInfo { frame: Some(frame), ..win(*n) }).collect();
+            windows.push(WindowInfo { frame: Some(frame), fullscreen_button: button, ..win(12) });
+            r.handle_at(
+                Input::Snapshot {
+                    pid: 1,
+                    result: Ok(AppSnapshot { windows, focused: Some(12), ..Default::default() }),
+                },
+                at,
+            )
+        };
+        // Like a Chromium browser: the window appears before its buttons.
+        snap_with(&mut r, false, t0);
+        let id = r.model.by_native[&(1, 12)];
+        assert_eq!(r.model.windows[&id].class, Class::Float);
+        snap_with(&mut r, true, t0 + std::time::Duration::from_secs(3));
+        assert_eq!(r.model.windows[&id].class, Class::Tile);
+        assert!(tiled(&r).contains(&id));
+
+        // A window still without the button after the wait stays floating
+        // for good.
+        let mut windows: Vec<WindowInfo> =
+            [10, 11, 12].iter().map(|n| WindowInfo { frame: Some(frame), ..win(*n) }).collect();
+        windows.push(WindowInfo { frame: Some(frame), fullscreen_button: false, ..win(13) });
+        let snap13 = |windows: Vec<WindowInfo>| Input::Snapshot {
+            pid: 1,
+            result: Ok(AppSnapshot { windows, focused: Some(13), ..Default::default() }),
+        };
+        r.handle_at(snap13(windows.clone()), t0);
+        r.handle_at(snap13(windows.clone()), t0 + std::time::Duration::from_secs(11));
+        windows[3].fullscreen_button = true;
+        r.handle_at(snap13(windows), t0 + std::time::Duration::from_secs(12));
+        assert_eq!(r.model.windows[&r.model.by_native[&(1, 13)]].class, Class::Float);
+    }
+
+    #[test]
+    fn the_menu_bar_marks_a_tiled_or_floating_focused_window() {
+        let mut r = tiling();
+        let state = r.tiling.menu_state(&r.model);
+        assert_eq!(state.window, Some(Class::Tile));
+        assert_eq!(state.title(), "1 ⊞");
+        cmd(&mut r, "layout floating");
+        let state = r.tiling.menu_state(&r.model);
+        assert_eq!(state.window, Some(Class::Float));
+        assert_eq!(state.title(), "1 ❐");
+        let other_mode = crate::tiling::MenuState { mode: "service".into(), problems: vec!["x".into()], ..state };
+        assert_eq!(other_mode.title(), "1 ❐ · service !");
+        let off = crate::tiling::MenuState { enabled: false, problems: Vec::new(), ..other_mode };
+        assert_eq!(off.title(), "Fract off");
     }
 }
