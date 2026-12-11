@@ -22,16 +22,14 @@ sang cấu hình của nó (xem mục 2.4).
 
 ### 2.1. Cách dễ: Homebrew
 
-Fract **chưa có bản phát hành**, nên hiện giờ hãy làm theo mục 2.2. Khi đã có bản phát hành trên tap
-`hong4rc/tap`, chỉ cần:
+Fract được phát hành trên tap `hong4rc/tap`, chỉ cần:
 
 ```sh
 brew install --cask hong4rc/tap/fract
-xattr -dr com.apple.quarantine /Applications/Fract.app
 ```
 
-Dòng thứ hai làm một lần: Fract không được Apple công chứng (notarize), nên macOS chặn lần mở đầu tiên. Lệnh
-`fract` cũng được cài sẵn, gõ ở đâu cũng được.
+Fract không được Apple công chứng (notarize). Bình thường macOS sẽ chặn lần mở đầu tiên, nhưng lệnh cài đã tự gỡ dấu
+chặn đó nên Fract mở được ngay. Lệnh `fract` cũng được cài sẵn, gõ ở đâu cũng được.
 
 ### 2.2. Cách tự build
 

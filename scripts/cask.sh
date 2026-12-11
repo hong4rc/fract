@@ -19,16 +19,23 @@ cask "fract" do
 
   url "$BASE/Fract-#{version}.zip"
   name "Fract"
-  desc "Tiling window manager that reads AeroSpace configs"
+  desc "Tiling window manager that understands AeroSpace configs"
   homepage "https://github.com/hong4rc/fract"
 
   # The bundle declares LSMinimumSystemVersion 14.0 and holds an Apple
   # Silicon binary only.
-  depends_on macos: :sonoma
   depends_on arch: :arm64
+  depends_on macos: :sonoma
 
   app "Fract.app"
   binary "#{appdir}/Fract.app/Contents/MacOS/fract"
+
+  # Fract is signed with its own certificate, not notarized, so macOS would
+  # refuse to open it ("could not verify ... free of malware") while the
+  # download's quarantine flag is set. Clear it on install and upgrade.
+  postflight_steps do
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Fract.app"]
+  end
 
   # The daemon brings every hidden window back when it quits, so it is
   # stopped before the bundle is replaced or removed. The login service is
@@ -43,12 +50,7 @@ cask "fract" do
   ]
 
   caveats <<~EOS
-    Fract is signed with its own certificate, not notarized, so clear the
-    quarantine flag once before the first start:
-
-      xattr -dr com.apple.quarantine #{appdir}/Fract.app
-
-    Then open Fract.app and allow it in System Settings > Privacy & Security
+    Open Fract.app and allow it in System Settings > Privacy & Security
     > Accessibility. The grant survives upgrades: every release is signed
     with the same certificate.
 

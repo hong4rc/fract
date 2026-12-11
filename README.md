@@ -26,17 +26,14 @@ its own, so most AeroSpace setups work at once. What it cannot convert is listed
 
 ## Install
 
-### Homebrew (not released yet)
-
-There is no release yet, so for now build from source (below). From the first release:
+### Homebrew
 
 ```sh
 brew install --cask hong4rc/tap/fract
-xattr -dr com.apple.quarantine /Applications/Fract.app
 ```
 
-Fract is signed with its own certificate, not notarized by Apple, so the second line is needed once. Apple Silicon and
-macOS 14 or later.
+Fract is signed with its own certificate, not notarized by Apple; the cask clears macOS's quarantine flag, so it opens
+without a warning. Apple Silicon and macOS 14 or later.
 
 ### From source
 
