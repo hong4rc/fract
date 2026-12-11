@@ -109,6 +109,9 @@ Fract additions:
   only for the window that has focus when the mouse button goes down; dragging any other tiled window snaps it back
   to its place when you let go, with no message. Click the window first, then drag it.
 - After a restart of the Mac, windows go back to their workspaces by app and title when tiling starts.
+- Locking the screen or watching a video in macOS fullscreen keeps every window on its workspace. macOS lists only
+  the windows of the Space on screen, so the other windows seem to close; Fract keeps them, and a window that comes
+  back as a new one afterwards returns to the workspace it was on.
 - `command-line-titles = false` keeps window titles out of `list-windows`, `tree`, `subscribe` and `debug-window`
   (macOS shows titles only to apps it trusts; by default Fract passes them on to any program of yours that asks).
 - Logging out, restarting or shutting down brings parked windows back first, and at the next start Fract brings back

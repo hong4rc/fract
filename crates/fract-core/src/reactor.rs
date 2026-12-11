@@ -120,7 +120,35 @@ pub struct Reactor {
     /// Things the owner should know that would otherwise reach only the log
     /// (a broken config, no key bindings, an automatic stop), by kind.
     problems: std::collections::BTreeMap<&'static str, String>,
+    /// Windows that closed lately, in case the screen was locking.
+    vanished: Vec<Vanished>,
 }
+
+/// A managed window that disappeared from its app's list. Apps list only the
+/// windows of the Space on screen, so windows "close" when the screen locks or
+/// a window goes fullscreen (its own Space), and a window can look closed just
+/// before Fract knows: macOS starts answering with empty lists a little before
+/// it announces the lock (measured on 27.2: 0.05 to 0.6 s). Such a window
+/// comes back afterwards as a new one, and would land on the focused workspace
+/// instead of its own.
+#[derive(Debug)]
+struct Vanished {
+    pid: i32,
+    native_id: u32,
+    title: String,
+    workspace: String,
+    /// The screen went away soon after: the window probably did not close.
+    went_with_screen: bool,
+    /// Forgotten after this; `None` while the screen stays away.
+    until: Option<Instant>,
+}
+
+/// How long a closed window is remembered in case the screen is going away.
+const VANISH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long after the screen is back a window lost with it may still come
+/// back. Apps can take a few seconds to answer the rescan.
+const RETURN_AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The rule that floats a standard window without a fullscreen button.
 const FIXED_SIZE_RULE: &str = "fixed-size-window";
@@ -150,12 +178,25 @@ impl Reactor {
             bindings_paused: false,
             last_menu: None,
             problems: Default::default(),
+            vanished: Vec::new(),
         }
     }
 
     /// The session is locked or not in use: window lists cannot be trusted.
     pub fn locked(&self) -> bool {
         self.login_window_in_front || self.lock_announced
+    }
+
+    /// The focused window is in native fullscreen, on a Space of its own.
+    fn fullscreen_in_front(&self) -> bool {
+        self.model.focused_window().and_then(|id| self.model.windows.get(&id)).is_some_and(|w| w.info.fullscreen)
+    }
+
+    /// The Space Fract manages is not on screen (locked, or a fullscreen
+    /// window in front). Apps list only the windows of the Space on screen,
+    /// so a window missing from a list may still be there.
+    fn away(&self) -> bool {
+        self.locked() || self.fullscreen_in_front()
     }
 
     pub fn handle(&mut self, input: Input) -> Vec<Effect> {
@@ -168,6 +209,7 @@ impl Reactor {
         let mut fx = Vec::new();
         let mut repair = false;
         let was_locked = self.locked();
+        let was_away = self.away();
         match input {
             Input::ScreenLocked(locked) => self.lock_announced = locked,
             Input::Screens(screens) if screens.is_empty() && !self.tiling.monitors.is_empty() => {
@@ -266,6 +308,31 @@ impl Reactor {
                 repair = true; // the screens may have changed while locked
             }
             _ => {}
+        }
+        match (was_away, self.away()) {
+            (false, true) => {
+                if !self.locked() {
+                    fx.push(Effect::Log(
+                        "a fullscreen window is in front; keeping the windows apps stop listing".into(),
+                    ));
+                }
+                // Windows that "closed" just before went with the screen.
+                self.vanished.retain(|v| v.until.is_some_and(|until| now < until));
+                for v in &mut self.vanished {
+                    v.went_with_screen = true;
+                    v.until = None;
+                }
+            }
+            (true, false) => {
+                if !fx.contains(&Effect::RescanAll) {
+                    fx.push(Effect::Log("no fullscreen window in front; rescanning every app".into()));
+                    fx.push(Effect::RescanAll);
+                }
+                for v in &mut self.vanished {
+                    v.until = Some(now + RETURN_AFTER_UNLOCK);
+                }
+            }
+            _ => self.vanished.retain(|v| v.until.is_none_or(|until| now < until)),
         }
         if self.locked() {
             return fx; // nothing on screen can be trusted or moved
@@ -604,6 +671,19 @@ impl Reactor {
         fx.push(Effect::Publish(Event::AppTerminated { pid }));
     }
 
+    /// The workspace of the window lost with the screen (locked, fullscreen)
+    /// that a new window of this app is, if any: the same window number, else
+    /// the same title.
+    fn returning(&mut self, pid: i32, info: &WindowInfo, now: Instant) -> Option<String> {
+        if self.locked() {
+            return None;
+        }
+        let back = |v: &Vanished| v.pid == pid && v.went_with_screen && v.until.is_some_and(|until| now < until);
+        let i = (self.vanished.iter().position(|v| back(v) && v.native_id == info.native_id))
+            .or_else(|| self.vanished.iter().position(|v| back(v) && v.title == info.title))?;
+        Some(self.vanished.remove(i).workspace)
+    }
+
     fn snapshot(&mut self, pid: i32, snap: AppSnapshot, now: Instant, fx: &mut Vec<Effect>) {
         let Some(app) = self.model.apps.get_mut(&pid) else { return }; // already quit
         let app_changed =
@@ -663,13 +743,16 @@ impl Reactor {
                 let window =
                     Window { id, pid, info, class, rule: rule.to_string(), settled, forced: None, first_seen: now };
                 self.model.by_native.insert((pid, native), id);
+                if let Some(workspace) = self.returning(pid, &window.info, now) {
+                    self.tiling.place_returning(id, workspace);
+                }
                 self.model.windows.insert(id, window);
                 let view = self.model.window_view(&self.model.windows[&id]);
                 fx.push(Effect::Publish(Event::WindowCreated { window: view }));
             }
         }
 
-        if self.locked() {
+        if self.away() {
             return;
         }
         let gone: Vec<_> = self
@@ -679,7 +762,18 @@ impl Reactor {
             .map(|w| (w.id, w.info.native_id))
             .collect();
         for (id, native) in gone {
-            self.model.windows.remove(&id);
+            if let Some(w) = self.model.windows.remove(&id)
+                && let Some(workspace) = self.tiling.workspace_of(id)
+            {
+                self.vanished.push(Vanished {
+                    pid,
+                    native_id: native,
+                    title: w.info.title,
+                    workspace: workspace.to_string(),
+                    went_with_screen: false,
+                    until: Some(now + VANISH_GRACE),
+                });
+            }
             self.model.by_native.remove(&(pid, native));
             fx.push(Effect::Log(format!("window {} of {name} closed", id.0)));
             fx.push(Effect::Publish(Event::WindowDestroyed { id, pid }));
@@ -1114,6 +1208,143 @@ mod tests {
         r.handle(snap(vec![at(10, 600.0)]));
         assert_eq!(r.model.windows.len(), 1);
         assert_eq!(tiled(&r).len(), 1);
+    }
+
+    /// Window 11 on workspace T, window 10 shown on workspace 1, as before
+    /// the lock in the log of 2026-12-09 15:47.
+    fn one_window_elsewhere() -> Reactor {
+        let mut r = tiling();
+        cmd(&mut r, "move-node-to-workspace T");
+        assert_eq!(r.tiling.workspace_of(WindowId(2)), Some("T"));
+        assert_eq!(r.tiling.focused_workspace, "1");
+        r
+    }
+
+    fn list_at(r: &mut Reactor, windows: Vec<WindowInfo>, now: Instant) -> Vec<Effect> {
+        r.handle_at(Input::Snapshot { pid: 1, result: Ok(AppSnapshot { windows, ..Default::default() }) }, now)
+    }
+
+    /// The new window of app 1 with this native id.
+    fn window_with(r: &Reactor, native: u32) -> WindowId {
+        r.model.by_native[&(1, native)]
+    }
+
+    #[test]
+    fn a_window_lost_just_before_the_lock_comes_back_to_its_workspace() {
+        use std::time::Duration;
+        let mut r = one_window_elsewhere();
+        let t0 = Instant::now();
+        // macOS stops listing window 11 a moment before it announces the lock.
+        list_at(&mut r, vec![win(10)], t0);
+        assert!(r.tiling.workspace_of(WindowId(2)).is_none(), "taken for closed");
+        r.handle_at(Input::ScreenLocked(true), t0 + Duration::from_millis(400));
+        list_at(&mut r, vec![], t0 + Duration::from_secs(1));
+        let unlocked = t0 + Duration::from_secs(300);
+        assert!(r.handle_at(Input::ScreenLocked(false), unlocked).contains(&Effect::RescanAll));
+        // The rescan finds it again, as a new window.
+        let fx = list_at(&mut r, vec![win(10), win(11)], unlocked + Duration::from_secs(2));
+        let back = window_with(&r, 11);
+        assert_ne!(back, WindowId(2));
+        assert_eq!(r.tiling.workspace_of(back), Some("T"));
+        assert_eq!(r.tiling.focused_workspace, "1", "the workspace shown does not change");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Log(l) if l.contains("before the screen went away"))), "{fx:?}");
+        // Taken once: a later new window opens where you are.
+        list_at(&mut r, vec![win(10), win(12)], unlocked + Duration::from_secs(3));
+        list_at(&mut r, vec![win(10), win(11), win(12)], unlocked + Duration::from_secs(4));
+        assert_eq!(r.tiling.workspace_of(window_with(&r, 11)), Some("1"));
+    }
+
+    #[test]
+    fn a_window_lost_to_the_lock_is_found_again_by_title() {
+        use std::time::Duration;
+        let mut r = one_window_elsewhere();
+        let t0 = Instant::now();
+        list_at(&mut r, vec![win(10)], t0);
+        r.handle_at(Input::ScreenLocked(true), t0 + Duration::from_millis(400));
+        let unlocked = t0 + Duration::from_secs(60);
+        r.handle_at(Input::ScreenLocked(false), unlocked);
+        // The app gave the window a new number; its title is the same.
+        let renumbered = WindowInfo { title: "window 11".into(), ..win(21) };
+        list_at(&mut r, vec![win(10), renumbered], unlocked + Duration::from_secs(1));
+        assert_eq!(r.tiling.workspace_of(window_with(&r, 21)), Some("T"));
+    }
+
+    #[test]
+    fn a_window_closed_well_before_the_lock_stays_closed() {
+        use std::time::Duration;
+        let mut r = one_window_elsewhere();
+        let t0 = Instant::now();
+        // Closed by hand, then the screen locks later.
+        list_at(&mut r, vec![win(10)], t0);
+        r.handle_at(Input::ScreenLocked(true), t0 + Duration::from_secs(30));
+        let unlocked = t0 + Duration::from_secs(60);
+        r.handle_at(Input::ScreenLocked(false), unlocked);
+        list_at(&mut r, vec![win(10), win(11)], unlocked + Duration::from_secs(1));
+        assert_eq!(r.tiling.workspace_of(window_with(&r, 11)), Some("1"));
+
+        // Lost to a lock, but it shows up long after the unlock.
+        let mut r = one_window_elsewhere();
+        list_at(&mut r, vec![win(10)], t0);
+        r.handle_at(Input::ScreenLocked(true), t0 + Duration::from_millis(400));
+        r.handle_at(Input::ScreenLocked(false), unlocked);
+        list_at(&mut r, vec![win(10), win(11)], unlocked + Duration::from_secs(60));
+        assert_eq!(r.tiling.workspace_of(window_with(&r, 11)), Some("1"));
+    }
+
+    /// `one_window_elsewhere`, plus a browser (app 2) with window 20 in front.
+    fn browser_in_front() -> Reactor {
+        let mut r = one_window_elsewhere();
+        r.handle(Input::AppLaunched(app(2, AppPolicy::Regular)));
+        browser(&mut r, vec![win(20)], 20, Instant::now());
+        r.handle(Input::AppActivated(2));
+        r
+    }
+
+    fn browser(r: &mut Reactor, windows: Vec<WindowInfo>, focused: u32, now: Instant) -> Vec<Effect> {
+        let snapshot = AppSnapshot { windows, focused: Some(focused), ..Default::default() };
+        r.handle_at(Input::Snapshot { pid: 2, result: Ok(snapshot) }, now)
+    }
+
+    #[test]
+    fn windows_stay_on_their_workspaces_through_a_fullscreen_video() {
+        use std::time::Duration;
+        let mut r = browser_in_front();
+        let home = |r: &Reactor, id| r.tiling.workspace_of(WindowId(id)).map(str::to_string);
+        let homes = |r: &Reactor| (home(r, 1), home(r, 2));
+        let (one, t) = (Some("1".to_string()), Some("T".to_string()));
+        assert_eq!(homes(&r), (one.clone(), t.clone()));
+        let t0 = Instant::now();
+        // The video goes fullscreen: the browser lists only its fullscreen
+        // window (a new one), on a Space of its own.
+        let fx = browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(21) }], 21, t0);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Log(l) if l.contains("fullscreen window is in front"))));
+        assert!(r.model.by_native.contains_key(&(2, 20)), "the browser's own window is kept");
+        // The other apps now list nothing.
+        list_at(&mut r, vec![], t0 + Duration::from_secs(1));
+        assert_eq!(homes(&r), (one.clone(), t.clone()));
+        // Leaving fullscreen: the browser window is back, the rest is rescanned.
+        let fx = browser(&mut r, vec![win(20)], 20, t0 + Duration::from_secs(60));
+        assert!(fx.contains(&Effect::RescanAll));
+        list_at(&mut r, vec![win(10), win(11)], t0 + Duration::from_secs(61));
+        assert_eq!(homes(&r), (one, t), "the same windows, where they were");
+        assert_eq!(r.tiling.focused_workspace, "1");
+        // A window really closed meanwhile goes on that rescan.
+        list_at(&mut r, vec![win(10)], t0 + Duration::from_secs(62));
+        assert!(r.tiling.workspace_of(WindowId(2)).is_none());
+    }
+
+    #[test]
+    fn a_window_lost_just_before_a_fullscreen_video_comes_back_to_its_workspace() {
+        use std::time::Duration;
+        let mut r = browser_in_front();
+        let t0 = Instant::now();
+        // App 1 stops listing window 11 a moment before the browser reports
+        // its fullscreen window.
+        list_at(&mut r, vec![win(10)], t0);
+        browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(21) }], 21, t0 + Duration::from_millis(300));
+        browser(&mut r, vec![win(20)], 20, t0 + Duration::from_secs(60));
+        list_at(&mut r, vec![win(10), win(11)], t0 + Duration::from_secs(61));
+        assert_eq!(r.tiling.workspace_of(window_with(&r, 11)), Some("T"));
     }
 
     /// Fract's own time per command with 30 windows in 5 apps, from command

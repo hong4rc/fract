@@ -382,6 +382,10 @@ pub struct Tiling {
     hints_saved_at: Option<Instant>,
     /// Apps launched lately that have shown no window yet, with when.
     launches: HashMap<i32, Instant>,
+    /// New windows that are an old one back (lost as the screen locked or a
+    /// window went fullscreen), and
+    /// the workspace that one was on. Taken when the window is placed.
+    returning: HashMap<WindowId, String>,
     /// The apps' workspaces in the hint store changed since the last save.
     hints_dirty: bool,
     last_journal: Option<Option<Journal>>,
@@ -456,6 +460,7 @@ impl Tiling {
             only_pids: None,
             hints_saved_at: None,
             launches: HashMap::new(),
+            returning: HashMap::new(),
             hints_dirty: false,
             last_journal: None,
             last_views: None,
@@ -877,7 +882,9 @@ impl Tiling {
             self.session_hints.get(&key).cloned()
         };
         let by_rule = || outcome.workspace.clone().map(|ws| (ws, outcome.by.join(", ")));
-        let placed = if outcome.workspace_by_title {
+        let placed = if let Some(ws) = self.returning.remove(&id) {
+            Some((ws, "where it was before the screen went away".to_string()))
+        } else if outcome.workspace_by_title {
             by_rule()
         } else if at_start {
             hinted()
@@ -1028,6 +1035,7 @@ impl Tiling {
         }
         let at_start = self.starting;
         self.waiting_for_title.retain(|id, _| managed_set.contains(id));
+        self.returning.retain(|id, _| model.windows.contains_key(id));
         let mut unplaced: Vec<WindowId> = managed.iter().filter(|id| !self.home.contains_key(id)).copied().collect();
         // Rules see windows in the order apps created them (window numbers
         // grow), so "the app's first window" means its oldest one.
@@ -1727,6 +1735,12 @@ impl Tiling {
 
     pub fn workspace_of(&self, id: WindowId) -> Option<&str> {
         self.home.get(&id).map(String::as_str)
+    }
+
+    /// The new window `id` is one Fract lost as the screen locked or a window
+    /// went fullscreen: it goes back to `workspace` instead of the focused one.
+    pub fn place_returning(&mut self, id: WindowId, workspace: String) {
+        self.returning.insert(id, workspace);
     }
 
     // ---- workspaces and monitors -------------------------------------------
