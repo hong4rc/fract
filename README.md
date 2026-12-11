@@ -1,12 +1,15 @@
 # Fract
 
-A tiling window manager for macOS, written in Rust. Fract reads [AeroSpace](https://github.com/nikitabobko/AeroSpace)
-configs, so an AeroSpace user can switch without rewriting anything.
+A tiling window manager for macOS, written in Rust. Fract understands the config syntax of
+[AeroSpace](https://github.com/nikitabobko/AeroSpace), and on its first start it converts your AeroSpace config into
+its own, so most AeroSpace setups work at once. What it cannot convert is listed in
+[Moving from AeroSpace](docs/aerospace-migration.md).
 
 - **Tiling with workspaces.** Windows sit side by side; workspaces 1, 2, 3… hold different sets of windows, and
   switching workspace hides the others. Everything is driven from the keyboard.
 - **Your AeroSpace setup, at once.** On its first start, with no config of its own, Fract converts
-  `~/.aerospace.toml`: key bindings, binding modes, Colemak, gaps and window rules.
+  `~/.aerospace.toml` (or `~/.config/aerospace/aerospace.toml`) once: key bindings, binding modes, Colemak, gaps and
+  window rules. Later changes to the AeroSpace file are not read.
 - **A short config.** Only what differs from the built-in settings: a workspace per key is one line, and a window
   rule is one line per app. `fract tidy-config --write` shortens a long config and checks it still binds the same keys.
 - **Layouts that survive.** An app you launch opens on the workspace where you last used it, with no config.
@@ -23,7 +26,9 @@ configs, so an AeroSpace user can switch without rewriting anything.
 
 ## Install
 
-### Homebrew (from the first release)
+### Homebrew (not released yet)
+
+There is no release yet, so for now build from source (below). From the first release:
 
 ```sh
 brew install --cask hong4rc/tap/fract
@@ -66,6 +71,7 @@ hidden window back on screen.
 | `alt-1` … `alt-9` | Go to workspace 1 … 9 |
 | `alt-shift-1` … `alt-shift-9` | Send the focused window to that workspace |
 | `alt-tab` | Back to the previous workspace |
+| `alt-shift-tab` | Move the whole workspace to the next monitor |
 | `alt-period`, `alt-shift-period` | Focus the next monitor, or send the window there |
 | `alt-slash`, `alt-comma` | Tiles or accordion layout, horizontal or vertical |
 | `alt-minus`, `alt-equal` | Shrink or grow the focused window |
@@ -105,7 +111,7 @@ alt-comma = []
 - New windows open on the workspace you are on (Cmd-N in a terminal opens beside it). An app you launch goes back to
   the workspace where you last used it, which Fract remembers by itself, so most setups need no `workspace` at all: an
   `[apps]` workspace only counts the first time Fract sees the app. A rule that picks windows by title still places
-  them. Floating apps (Finder, System Settings) always open where you are.
+  them. Floating apps (Finder, System Settings) open where you are, unless their `[apps]` entry names a workspace.
 - Built in: small Apple utilities (Calculator, System Settings, FaceTime and a few more) float, and browsers' sign-in,
   sign-up and consent windows float. An entry of your own for the same app overrides it.
 - `[keys.service]` adds to the service mode the same way.

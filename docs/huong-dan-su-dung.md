@@ -15,13 +15,15 @@ Fract là một người bạn **xếp vở ngay ngắn giúp bạn**:
   Chuyển sang bàn 2 thì vở của bàn 1 được cất đi, chuyển lại bàn 1 thì vở hiện ra đúng chỗ cũ.
 - Bạn điều khiển tất cả bằng **bàn phím**, không cần kéo chuột.
 
-Fract chạy trên macOS và đọc được file cấu hình của AeroSpace.
+Fract chạy trên macOS và hiểu cú pháp cấu hình của AeroSpace. Lần mở đầu tiên, nó chuyển cấu hình AeroSpace của bạn
+sang cấu hình của nó (xem mục 2.4).
 
 ## 2. Cài đặt (làm một lần)
 
 ### 2.1. Cách dễ: Homebrew
 
-Khi Fract đã được phát hành lên tap `hong4rc/tap`, chỉ cần:
+Fract **chưa có bản phát hành**, nên hiện giờ hãy làm theo mục 2.2. Khi đã có bản phát hành trên tap
+`hong4rc/tap`, chỉ cần:
 
 ```sh
 brew install --cask hong4rc/tap/fract
@@ -38,7 +40,7 @@ macOS chỉ cho một ứng dụng điều khiển cửa sổ khi bạn cấp **
 định, chỉ một lần, rồi build và đóng gói:
 
 ```sh
-cd ~/project/ai/fract
+git clone https://github.com/hong4rc/fract && cd fract
 scripts/make-signing-identity.sh
 cargo build --release
 scripts/bundle.sh target/release/fract
@@ -47,11 +49,12 @@ scripts/bundle.sh target/release/fract
 Kết quả là `dist/Fract.app`. Khi macOS hỏi mật khẩu keychain để ký, bấm **Always Allow** thì lần sau không hỏi
 nữa. Nếu chương trình không đổi, bước ký được bỏ qua.
 
-Tạo lối tắt để gõ lệnh `fract` ở đâu cũng được (thư mục `~/.local/bin` cần nằm trong `PATH`):
+Tạo lối tắt để gõ lệnh `fract` ở đâu cũng được (chạy trong thư mục `fract` vừa tải về; thư mục `~/.local/bin` cần
+nằm trong `PATH`):
 
 ```sh
 mkdir -p ~/.local/bin
-ln -sf ~/project/ai/fract/dist/Fract.app/Contents/MacOS/fract ~/.local/bin/fract
+ln -sf "$PWD/dist/Fract.app/Contents/MacOS/fract" ~/.local/bin/fract
 ```
 
 ### 2.3. Mở Fract và cấp quyền
@@ -69,12 +72,15 @@ fract ping
 
 `fract doctor` in `ok` cho mỗi mục ổn và `WARN` cho mục cần sửa, kèm chỗ cần vào để sửa.
 
-### 2.4. Đang dùng AeroSpace? Không cần làm gì thêm
+### 2.4. Đang dùng AeroSpace? Thường không cần làm gì thêm
 
-Lần mở đầu tiên, nếu bạn chưa có file cấu hình của Fract mà có `~/.aerospace.toml`, Fract **tự chuyển** file đó
-sang `~/.config/fract/fract.toml`: phím tắt, Colemak, luật cho từng ứng dụng, khoảng trống giữa cửa sổ. File mới
-được viết gọn (xem mục 6): chỉ những gì khác mặc định, mỗi ứng dụng một dòng. Những dòng Fract không hiểu được ghi
-thành chú thích ở đầu file để bạn xem.
+Lần mở đầu tiên, nếu bạn **chưa có** file cấu hình của Fract mà có `~/.aerospace.toml` (hoặc
+`~/.config/aerospace/aerospace.toml`), Fract **tự chuyển** file đó sang `~/.config/fract/fract.toml`: phím tắt,
+Colemak, luật cho từng ứng dụng, khoảng trống giữa cửa sổ. File mới được viết gọn (xem mục 6): chỉ những gì khác mặc
+định, mỗi ứng dụng một dòng. Những dòng Fract không hiểu được ghi thành chú thích ở đầu file để bạn xem.
+
+Việc chuyển này chỉ làm **một lần**. Sau đó Fract chỉ đọc file của nó, sửa `~/.aerospace.toml` không còn tác dụng.
+Đã có file cấu hình của Fract thì Fract không chuyển nữa; muốn chuyển lại, dùng `fract import-aerospace` (mục 6.1).
 
 ### 2.5. Tắt AeroSpace trước
 
@@ -294,8 +300,8 @@ chính quy so với tên cửa sổ), `float-extra-windows`. Luật theo tên c�
 
 Thường bạn **không cần** ghi số bàn. Cửa sổ mới luôn mở ở bàn bạn đang đứng: đang ở bàn T bấm Cmd+N trong Ghostty
 thì cửa sổ mới nằm ở bàn T. Mở lại một ứng dụng đã tắt thì nó về bàn bạn dùng nó lần cuối, Fract tự nhớ. Số bàn
-trong `[apps]` chỉ dùng cho lần đầu Fract gặp ứng dụng đó. Ứng dụng nổi (Finder, System Settings) thì luôn mở ở
-bàn bạn đang đứng.
+trong `[apps]` chỉ dùng cho lần đầu Fract gặp ứng dụng đó. Ứng dụng nổi (Finder, System Settings) thì mở ở bàn bạn
+đang đứng, trừ khi dòng `[apps]` của nó ghi số bàn.
 
 Có sẵn trong Fract, không cần ghi: Calculator, System Settings, FaceTime và vài tiện ích nhỏ của Apple luôn nổi; cửa
 sổ đăng nhập, đăng ký của Safari, Chrome, Edge, Firefox, Brave, Arc, Vivaldi luôn nổi. Ghi một dòng cho cùng ứng dụng
