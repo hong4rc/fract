@@ -409,6 +409,7 @@ impl Reactor {
             // Moves asked for meanwhile missed the windows apps did not list.
             repair = true;
         }
+        self.tiling.lost = self.vanished.iter().map(|v| (v.pid, v.native_id, v.workspace.clone())).collect();
         if self.locked() {
             return fx; // nothing on screen can be trusted or moved
         }
@@ -2253,6 +2254,42 @@ mod tests {
         let moved = fresh.model.by_native[&(1, 11)];
         assert_eq!(fresh.tiling.workspace_of(moved), Some("4"));
         assert!(fresh.tiling.hint_store.layout.is_none(), "used once");
+    }
+
+    /// The live test of 2026-12-23 21:54:24: lists went empty 0.5 s before the
+    /// fullscreen window showed, so Fract had lost the others when it quit.
+    /// A lock does the same.
+    #[test]
+    fn a_restart_behind_a_fullscreen_window_or_a_lock_forgets_no_window() {
+        let retitled = |n| WindowInfo { title: format!("renamed {n}"), ..at(n, 0.0) };
+        for lock in [false, true] {
+            let mut r = one_window_elsewhere();
+            let t0 = Instant::now();
+            list_at(&mut r, vec![], t0);
+            assert_eq!(homes(&r), (None, None), "lost before Fract knows why");
+            if lock {
+                r.handle_at(Input::ScreenLocked(true), t0 + secs(0.5));
+            } else {
+                let snapshot = AppSnapshot {
+                    windows: vec![WindowInfo { fullscreen: true, ..retitled(10) }],
+                    focused: Some(10),
+                    ..Default::default()
+                };
+                r.handle_at(Input::Snapshot { pid: 1, result: Ok(snapshot) }, t0 + secs(0.5));
+            }
+            let (_, fx) = r.run_at(&Command::Enable(crate::command::Toggle::Off), t0 + secs(600.0));
+            let store = fx.iter().find_map(|e| if let Effect::SaveHints(s) = e { Some(s) } else { None }).unwrap();
+            // Through the file, as the next daemon reads it.
+            let store = serde_json::from_str(&serde_json::to_string(store).unwrap()).unwrap();
+
+            let mut fresh = started();
+            fresh.handle(Input::Screens(vec![screen(1, SCREEN)]));
+            list_at(&mut fresh, vec![retitled(10), retitled(11)], Instant::now());
+            fresh.tiling.hint_store = store;
+            fresh.tiling.use_hints_at_next_start(true);
+            fresh.run(&Command::Enable(crate::command::Toggle::On)).0.unwrap();
+            assert_eq!(homes(&fresh), (Some("1"), Some("T")), "lock: {lock}");
+        }
     }
 
     #[test]

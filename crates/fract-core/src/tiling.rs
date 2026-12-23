@@ -259,6 +259,10 @@ pub struct Journal {
     /// Frames to give back to floating windows when they are shown again.
     pub saved_frames: Vec<SavedFrame>,
     pub sticky: Vec<(i32, u32)>,
+    /// Windows no app listed as the screen went away (locked, or behind a
+    /// fullscreen window), and their workspaces.
+    #[serde(default)]
+    pub lost: Vec<(i32, u32, String)>,
     /// When the Mac started (seconds since 1970), filled in by the daemon:
     /// process ids repeat after a restart, so a file from an earlier boot
     /// must not be trusted.
@@ -391,6 +395,9 @@ pub struct Tiling {
     /// window went fullscreen), and
     /// the workspace that one was on. Taken when the window is placed.
     returning: HashMap<WindowId, String>,
+    /// Process id, macOS window number and workspace of the windows the
+    /// reactor expects back, for the state file and the saved layout.
+    pub lost: Vec<(i32, u32, String)>,
     /// The apps' workspaces in the hint store changed since the last save.
     hints_dirty: bool,
     last_journal: Option<Option<Journal>>,
@@ -467,6 +474,7 @@ impl Tiling {
             launches: HashMap::new(),
             started: HashMap::new(),
             returning: HashMap::new(),
+            lost: Vec::new(),
             hints_dirty: false,
             last_journal: None,
             last_views: None,
@@ -738,6 +746,11 @@ impl Tiling {
         for (pid, native) in &journal.sticky {
             if let Some(id) = resolve(*pid, *native) {
                 self.sticky.insert(id);
+            }
+        }
+        for (pid, native, ws) in &journal.lost {
+            if let Some(id) = resolve(*pid, *native) {
+                self.place_returning(id, ws.clone());
             }
         }
         for m in 0..self.monitors.len() {
@@ -1578,6 +1591,7 @@ impl Tiling {
                 .filter_map(|(id, frame)| key(*id).map(|(pid, native_id)| SavedFrame { pid, native_id, frame: *frame }))
                 .collect(),
             sticky: self.sticky.iter().filter_map(|id| key(*id)).collect(),
+            lost: self.lost.clone(),
             boot_time: None,
         }
     }
