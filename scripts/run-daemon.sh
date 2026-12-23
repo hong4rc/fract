@@ -6,10 +6,12 @@
 #   scripts/run-daemon.sh --stop                stop the daemon
 #   scripts/run-daemon.sh -- <daemon options>   restart with options, for
 #                                               example -- --timing --config <file>
+# FRACT_APP=<path>/Fract.app runs that bundle as it is, without building (the
+# signed release, before it is published).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-APP="$ROOT/dist/Fract.app"
+APP=${FRACT_APP:-"$ROOT/dist/Fract.app"}
 FRACT="$APP/Contents/MacOS/fract"
 PATTERN="Fract.app/Contents/MacOS/fract daemon"
 
@@ -31,9 +33,11 @@ if (($# > 0)) && launchctl print "$SERVICE" >/dev/null 2>&1; then
   exit 1
 fi
 
-(cd "$ROOT" && cargo build --release --quiet)
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
-"$ROOT/scripts/bundle.sh" "$ROOT/target/release/fract" "$VERSION" >/dev/null
+if [[ -z ${FRACT_APP:-} ]]; then
+  (cd "$ROOT" && cargo build --release --quiet)
+  VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
+  "$ROOT/scripts/bundle.sh" "$ROOT/target/release/fract" "$VERSION" >/dev/null
+fi
 if launchctl print "$SERVICE" >/dev/null 2>&1; then
   # Installed with fract service install: launchd owns the daemon.
   # A clean quit first (windows come back), then launchd starts the new build.

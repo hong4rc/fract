@@ -626,6 +626,12 @@ impl Tiling {
         self.starting = true;
         self.sync(model);
         self.starting = false;
+        // An app that listed no window yet may only be slow (just unlocked):
+        // the windows it shows soon are ones it had, as after its launch.
+        let shown: HashSet<i32> = self.home.keys().filter_map(|id| Some(model.windows.get(id)?.pid)).collect();
+        for pid in model.apps.keys().filter(|pid| !shown.contains(pid)) {
+            self.app_launched(*pid, true, self.now);
+        }
         self.session_hints.clear();
         self.callbacks.extend(self.config.after_startup_command.iter().cloned());
         if let Some(id) = model.focused_window().filter(|id| self.home.contains_key(id)) {

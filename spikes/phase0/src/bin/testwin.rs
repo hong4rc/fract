@@ -5,7 +5,11 @@
 //!
 //! With --churn, every SECS seconds it alternately opens one more window and
 //! closes it again, so watchers see real create and destroy events.
+//!
+//! Each line on standard input takes the first window into macOS fullscreen,
+//! or out of it.
 
+use std::io::BufRead;
 use std::time::Duration;
 
 use dispatch2::DispatchQueue;
@@ -56,6 +60,18 @@ fn main() {
             }
         });
     }
+    std::thread::spawn(|| {
+        for _ in std::io::stdin().lock().lines().map_while(Result::ok) {
+            DispatchQueue::main().exec_async(|| {
+                // SAFETY: the main queue always runs on the main thread.
+                let mtm = unsafe { MainThreadMarker::new_unchecked() };
+                let app = NSApplication::sharedApplication(mtm);
+                if let Some(w) = app.windows().iter().find(|w| w.title().to_string() == "fract-testwin 1") {
+                    w.toggleFullScreen(None);
+                }
+            });
+        }
+    });
     println!("testwin pid {} with {} windows", std::process::id(), windows.len());
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);

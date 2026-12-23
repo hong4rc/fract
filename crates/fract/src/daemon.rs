@@ -651,8 +651,10 @@ impl Daemon {
         if scanning && self.listed_at.is_some_and(|at| at.elapsed() < STARTUP_WAIT) {
             return;
         }
-        if self.reactor.locked() {
-            return; // at login or after a crash while locked: try again once unlocked
+        if !self.reactor.lists_are_true(Instant::now()) {
+            // At login, after a crash or an upgrade, while locked or behind a
+            // fullscreen window: try again once every app lists its windows.
+            return;
         }
         self.started = true;
         self.refresh_other_manager();

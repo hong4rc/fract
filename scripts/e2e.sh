@@ -4,6 +4,7 @@
 # Automated end-to-end test on the real Mac, about two minutes, no person
 # needed:
 #   bash scripts/e2e.sh
+#   FRACT_APP=dist/Fract.app bash scripts/e2e.sh    (that bundle, not a new build)
 # It opens three throwaway test windows and runs Fract in test mode, which
 # manages only those windows: none of yours move. It does need AeroSpace to be
 # quit while it runs (two window managers would fight over the test windows),
@@ -14,12 +15,17 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-F="$ROOT/dist/Fract.app/Contents/MacOS/fract"
+if [[ -n ${FRACT_APP:-} ]]; then
+  FRACT_APP=$(cd "$FRACT_APP" && pwd)
+  export FRACT_APP
+fi
+F="${FRACT_APP:-$ROOT/dist/Fract.app}/Contents/MacOS/fract"
 TESTWIN="$ROOT/spikes/phase0/target/release/testwin"
 LOG="$HOME/Library/Logs/Fract/fract.log"
 OUT="$HOME/Library/Logs/Fract/e2e.txt"
 CFG="$HOME/Library/Application Support/Fract/e2e-config.toml"
 STATE="$HOME/Library/Application Support/Fract/state.json"
+HINTS="$HOME/Library/Application Support/Fract/hints.json"
 
 locked() {
   python3 - <<'EOF'
@@ -52,6 +58,7 @@ note "e2e run, $(date '+%Y-%m-%d %H:%M')"
 PASS=0
 FAIL=0
 TPID=""
+PIPE=$(mktemp -u -t fract-testwin)
 AEROSPACE_WAS_RUNNING=""
 SERVICE="gui/$(id -u)/dev.fract.Fract"
 SERVICE_PLIST="$HOME/Library/LaunchAgents/dev.fract.Fract.plist"
@@ -63,11 +70,14 @@ unload_service() {
   launchctl print "$SERVICE" >/dev/null 2>&1 || return 0
   SERVICE_WAS_LOADED=1
   launchctl bootout "$SERVICE"
-  for _ in $(seq 50); do pgrep -f "Fract.app/Contents/MacOS/fract daemon" >/dev/null || return 0; sleep 0.1; done
+  for _ in $(seq 50); do pgrep -f "Fract.app/Contents/MacOS/fract daemon" >/dev/null || break; sleep 0.1; done
+  # The layout your daemon just saved: the test daemon would overwrite it.
+  if [[ -f $HINTS ]]; then cp -p "$HINTS" "$HINTS.e2e"; fi
 }
 reload_service() {
   [[ -n $SERVICE_WAS_LOADED ]] || return 1
   bash "$ROOT/scripts/run-daemon.sh" --stop >/dev/null 2>&1 || true
+  if [[ -f $HINTS.e2e ]]; then mv -f "$HINTS.e2e" "$HINTS"; fi
   launchctl bootstrap "gui/$(id -u)" "$SERVICE_PLIST"
 }
 
@@ -108,6 +118,7 @@ enable() { for _ in $(seq 30); do "$F" enable on >/dev/null 2>&1 && return 0; sl
 cleanup() {
   "$F" enable off >/dev/null 2>&1 || true
   [[ -n $TPID ]] && kill "$TPID" 2>/dev/null || true
+  rm -f "$PIPE"
   # Back to the everyday daemon: through the service when it was loaded,
   # otherwise watching only, all windows.
   reload_service || bash "$ROOT/scripts/run-daemon.sh" >/dev/null 2>&1 || true
@@ -127,8 +138,10 @@ if pgrep -xq AeroSpace; then
   pgrep -xq AeroSpace && { note "AeroSpace did not quit"; exit 3; }
 fi
 unload_service
-"$TESTWIN" 3 >/dev/null &
+mkfifo "$PIPE"
+"$TESTWIN" 3 <"$PIPE" >/dev/null &
 TPID=$!
+exec 3>"$PIPE" # a line sent here takes test window 1 in or out of fullscreen
 sleep 1.5
 START=$(wc -l <"$LOG")
 start_daemon
@@ -194,6 +207,22 @@ sleep 3
 run macos-native-fullscreen off --window-id "$FS"
 sleep 9
 check "after fullscreen every window is on its own workspace" "([.[] | {id, workspace}] | sort_by(.id)) == $BEFORE"
+
+# A start behind a fullscreen window finds none of the others, as one while
+# the screen is locked does. It must wait, or it takes them for new windows.
+HOMES='([.[] | {n: ."native-id", workspace}] | sort_by(.n))'
+BEFORE=$(wins | jq -c "$HOMES")
+echo >&3
+check "test window 1 goes into fullscreen by itself" 'any(.[]; .fullscreen)'
+sleep 2
+run quit
+for _ in $(seq 50); do [[ -z $(daemon_pid) ]] && break; sleep 0.1; done
+start_daemon
+enable
+sleep 2
+echo >&3
+sleep 8
+check "a start behind a fullscreen window puts every window back" "$HOMES == $BEFORE"
 
 # Crash safety: kill -9 while a window is parked; the restart brings it back.
 C=$(focused_id)

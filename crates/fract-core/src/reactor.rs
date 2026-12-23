@@ -227,6 +227,13 @@ impl Reactor {
         self.back_at.is_some_and(|at| now.saturating_duration_since(at) < span)
     }
 
+    /// Whether the apps' window lists can be believed: the screen is not
+    /// away, and has settled since it came back. A start before that would
+    /// find no window to put back on its workspace.
+    pub fn lists_are_true(&self, now: Instant) -> bool {
+        !self.away() && !self.back_within(SCREEN_SETTLE, now)
+    }
+
     pub fn handle(&mut self, input: Input) -> Vec<Effect> {
         self.handle_at(input, Instant::now())
     }
@@ -1586,6 +1593,54 @@ mod tests {
         list_at(&mut r, vec![win(10), win(11)], unlocked + secs(0.08));
         assert_eq!(homes(&r), (Some("1"), Some("T")));
         assert_eq!(r.model.by_native[&(1, 11)], WindowId(2));
+    }
+
+    /// App 1, last used on workspace 4, running before Fract starts.
+    fn before_the_start() -> Reactor {
+        let mut r = Reactor::new(Rules::builtin());
+        r.tiling.hint_store.apps.insert("com.example.app1".into(), "4".into());
+        r.handle(Input::Screens(vec![screen(1, SCREEN)]));
+        r
+    }
+
+    /// The log of 2026-12-23 21:14:04: Fract had started while the screen was
+    /// locked and tiled the moment it was unlocked, 0.2 s before the apps
+    /// listed a window: all of them landed on workspace 1.
+    #[test]
+    fn a_start_while_locked_waits_until_the_apps_list_their_windows() {
+        let mut r = before_the_start();
+        let t0 = Instant::now();
+        assert!(r.lists_are_true(t0), "an ordinary start does not wait");
+        r.handle_at(Input::AppLaunched(app(1, AppPolicy::Regular)), t0);
+        r.handle_at(Input::ScreenLocked(true), t0);
+        list_at(&mut r, vec![], t0 + secs(0.1));
+        assert!(!r.lists_are_true(t0 + secs(500.0)));
+        let unlocked = t0 + secs(600.0);
+        r.handle_at(Input::ScreenLocked(false), unlocked);
+        assert!(!r.lists_are_true(unlocked), "no app has answered yet");
+        list_at(&mut r, vec![at(10, 0.0)], unlocked + secs(0.5));
+        let settled = unlocked + secs(2.1);
+        r.handle_at(Input::Tick, settled);
+        assert!(r.lists_are_true(settled));
+        r.run_at(&Command::Enable(crate::command::Toggle::On), settled).0.unwrap();
+        assert_eq!(homes(&r).0, Some("4"));
+    }
+
+    #[test]
+    fn a_window_listed_late_after_the_start_goes_where_its_app_was() {
+        let mut r = before_the_start();
+        let t0 = Instant::now();
+        r.handle_at(Input::AppLaunched(app(1, AppPolicy::Regular)), t0);
+        list_at(&mut r, vec![], t0);
+        // Running for long: this start is not the app's launch.
+        let start = t0 + secs(600.0);
+        r.run_at(&Command::Enable(crate::command::Toggle::On), start).0.unwrap();
+        assert_eq!(r.tiling.focused_workspace, "1");
+        list_at(&mut r, vec![at(10, 0.0)], start + secs(3.0));
+        list_at(&mut r, vec![at(10, 0.0), at(11, 0.0)], start + secs(5.0));
+        assert_eq!(homes(&r), (Some("4"), Some("4")));
+        list_at(&mut r, vec![at(10, 0.0), at(11, 0.0), at(12, 0.0)], start + secs(60.0));
+        assert_eq!(r.tiling.workspace_of(window_with(&r, 12)), Some("1"), "opened later: where you are");
     }
 
     /// The log of 2026-12-23 12:00: Edge restarted with two windows. The first
