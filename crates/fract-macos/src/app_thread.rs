@@ -74,6 +74,9 @@ const WINDOW_NOTIFICATIONS: &[&str] = &[
 ];
 
 pub enum Command {
+    /// Scan now and report the result even if it is the same as the last one:
+    /// the reactor may not have believed that one (screen locked, a change of
+    /// Space).
     Rescan,
     /// Move and resize windows: (native id, frame). With `issued`, the time
     /// the request reached the daemon, the write time is logged.
@@ -256,7 +259,10 @@ fn watch(info: AppInfo, sink: Sink, rx: Receiver<Command>, safety_rescan: Durati
         let mut rescan = DIRTY.replace(false) || Instant::now() >= next_safety;
         loop {
             match rx.try_recv() {
-                Ok(Command::Rescan) => rescan = true,
+                Ok(Command::Rescan) => {
+                    w.last_sent = None;
+                    rescan = true;
+                }
                 Ok(Command::SetFrames { frames, issued, done }) => {
                     if !w.know(frames.iter().map(|(id, _)| *id)) {
                         return;

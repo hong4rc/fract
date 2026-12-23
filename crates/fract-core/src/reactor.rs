@@ -122,6 +122,11 @@ pub struct Reactor {
     problems: std::collections::BTreeMap<&'static str, String>,
     /// Windows that closed lately, in case the screen was locking.
     vanished: Vec<Vanished>,
+    /// When the screen came back (unlocked, a fullscreen window left);
+    /// `None` while it is away.
+    back_at: Option<Instant>,
+    /// Every app is still to be asked again once the screen has settled.
+    settle_scan_due: bool,
 }
 
 /// A managed window that disappeared from its app's list. Apps list only the
@@ -137,10 +142,19 @@ struct Vanished {
     native_id: u32,
     title: String,
     workspace: String,
+    /// It was in native fullscreen: its Space may only be off screen
+    /// (Command-Tab to another app), so it is remembered until its app quits.
+    fullscreen: bool,
     /// The screen went away soon after: the window probably did not close.
     went_with_screen: bool,
     /// Forgotten after this; `None` while the screen stays away.
     until: Option<Instant>,
+}
+
+impl Vanished {
+    fn remembered(&self, now: Instant) -> bool {
+        self.fullscreen || self.until.is_none_or(|until| now < until)
+    }
 }
 
 /// How long a closed window is remembered in case the screen is going away.
@@ -149,6 +163,13 @@ const VANISH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long after the screen is back a window lost with it may still come
 /// back. Apps can take a few seconds to answer the rescan.
 const RETURN_AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long after the screen is back a window missing from its app's list is
+/// still kept. macOS animates the change of Space, and lists nothing until it
+/// is done (measured on 27.2: lists empty from 6 ms after a fullscreen video
+/// ended, the browser's own windows back after 0.4 to 0.6 s). Then every app
+/// is asked again, and that answer is believed.
+const SCREEN_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The rule that floats a standard window without a fullscreen button.
 const FIXED_SIZE_RULE: &str = "fixed-size-window";
@@ -179,6 +200,8 @@ impl Reactor {
             last_menu: None,
             problems: Default::default(),
             vanished: Vec::new(),
+            back_at: None,
+            settle_scan_due: false,
         }
     }
 
@@ -197,6 +220,11 @@ impl Reactor {
     /// so a window missing from a list may still be there.
     fn away(&self) -> bool {
         self.locked() || self.fullscreen_in_front()
+    }
+
+    /// Whether the screen came back less than `span` ago.
+    fn back_within(&self, span: std::time::Duration, now: Instant) -> bool {
+        self.back_at.is_some_and(|at| now.saturating_duration_since(at) < span)
     }
 
     pub fn handle(&mut self, input: Input) -> Vec<Effect> {
@@ -256,7 +284,9 @@ impl Reactor {
                 }
             }
             Input::AppLaunched(info) => {
-                self.tiling.app_launched(info.pid, now);
+                // Also sent each time an app comes to the front.
+                let known = self.model.apps.contains_key(&info.pid) || self.dormant.contains_key(&info.pid);
+                self.tiling.app_launched(info.pid, !known, now);
                 self.launched(info, &mut fx)
             }
             Input::AppActivated(pid) => {
@@ -316,9 +346,11 @@ impl Reactor {
                         "a fullscreen window is in front; keeping the windows apps stop listing".into(),
                     ));
                 }
+                self.back_at = None;
+                self.settle_scan_due = false;
                 // Windows that "closed" just before went with the screen.
-                self.vanished.retain(|v| v.until.is_some_and(|until| now < until));
-                for v in &mut self.vanished {
+                self.vanished.retain(|v| v.remembered(now));
+                for v in self.vanished.iter_mut().filter(|v| v.until.is_some_and(|until| now < until)) {
                     v.went_with_screen = true;
                     v.until = None;
                 }
@@ -328,11 +360,20 @@ impl Reactor {
                     fx.push(Effect::Log("no fullscreen window in front; rescanning every app".into()));
                     fx.push(Effect::RescanAll);
                 }
-                for v in &mut self.vanished {
+                self.back_at = Some(now);
+                self.settle_scan_due = true;
+                fx.push(Effect::WakeAfter(SCREEN_SETTLE + std::time::Duration::from_millis(10)));
+                for v in self.vanished.iter_mut().filter(|v| v.until.is_none()) {
                     v.until = Some(now + RETURN_AFTER_UNLOCK);
                 }
             }
-            _ => self.vanished.retain(|v| v.until.is_none_or(|until| now < until)),
+            _ => self.vanished.retain(|v| v.remembered(now)),
+        }
+        if self.settle_scan_due && !self.back_within(SCREEN_SETTLE, now) {
+            self.settle_scan_due = false;
+            fx.push(Effect::RescanAll);
+            // Moves asked for meanwhile missed the windows apps did not list.
+            repair = true;
         }
         if self.locked() {
             return fx; // nothing on screen can be trusted or moved
@@ -656,6 +697,7 @@ impl Reactor {
 
     fn terminated(&mut self, pid: i32, fx: &mut Vec<Effect>) {
         self.dormant.remove(&pid);
+        self.vanished.retain(|v| v.pid != pid);
         let Some(app) = self.model.apps.remove(&pid) else { return };
         let gone: Vec<_> = self.model.windows_of(pid).map(|w| (w.id, w.info.native_id)).collect();
         for (id, native) in gone {
@@ -671,20 +713,21 @@ impl Reactor {
         fx.push(Effect::Publish(Event::AppTerminated { pid }));
     }
 
-    /// The workspace of the window lost with the screen (locked, fullscreen)
-    /// that a new window of this app is, if any: the same window number, else
-    /// the same title.
+    /// The workspace of the vanished window that a new window of this app is,
+    /// if any: the same window number, which names one window for as long as
+    /// its app runs, else the same title if it was lost with the screen.
     fn returning(&mut self, pid: i32, info: &WindowInfo, now: Instant) -> Option<String> {
-        if self.locked() {
-            return None;
-        }
-        let back = |v: &Vanished| v.pid == pid && v.went_with_screen && v.until.is_some_and(|until| now < until);
-        let i = (self.vanished.iter().position(|v| back(v) && v.native_id == info.native_id))
-            .or_else(|| self.vanished.iter().position(|v| back(v) && v.title == info.title))?;
+        let by_number = |v: &Vanished| v.pid == pid && v.native_id == info.native_id && v.remembered(now);
+        let by_title = |v: &Vanished| {
+            v.pid == pid && v.went_with_screen && v.until.is_some_and(|until| now < until) && v.title == info.title
+        };
+        let i = (self.vanished.iter().position(by_number)).or_else(|| self.vanished.iter().position(by_title))?;
         Some(self.vanished.remove(i).workspace)
     }
 
     fn snapshot(&mut self, pid: i32, snap: AppSnapshot, now: Instant, fx: &mut Vec<Effect>) {
+        // Before this list is taken in: it can be the one that ends fullscreen.
+        let was_away = self.away();
         let Some(app) = self.model.apps.get_mut(&pid) else { return }; // already quit
         let app_changed =
             app.state != AppState::Ready || app.hidden != snap.hidden || app.without_id != snap.without_id;
@@ -752,9 +795,11 @@ impl Reactor {
             }
         }
 
-        if self.away() {
+        if was_away || self.away() || self.back_within(SCREEN_SETTLE, now) {
             return;
         }
+        // Lost soon after the screen came back: a slow Mac may still list it.
+        let grace = if self.back_within(RETURN_AFTER_UNLOCK, now) { RETURN_AFTER_UNLOCK } else { VANISH_GRACE };
         let gone: Vec<_> = self
             .model
             .windows_of(pid)
@@ -770,8 +815,9 @@ impl Reactor {
                     native_id: native,
                     title: w.info.title,
                     workspace: workspace.to_string(),
+                    fullscreen: w.info.fullscreen,
                     went_with_screen: false,
-                    until: Some(now + VANISH_GRACE),
+                    until: Some(now + grace),
                 });
             }
             self.model.by_native.remove(&(pid, native));
@@ -1204,8 +1250,10 @@ mod tests {
         assert!(r.locked());
         let fx = r.handle(Input::ScreenLocked(false));
         assert!(fx.contains(&Effect::RescanAll));
-        // A window really closed while locked goes on the first scan after.
-        r.handle(snap(vec![at(10, 600.0)]));
+        // A window really closed while locked goes once the screen has settled.
+        let settled = Instant::now() + std::time::Duration::from_secs(3);
+        assert!(r.handle_at(Input::Tick, settled).contains(&Effect::RescanAll));
+        r.handle_at(snap(vec![at(10, 600.0)]), settled);
         assert_eq!(r.model.windows.len(), 1);
         assert_eq!(tiled(&r).len(), 1);
     }
@@ -1248,10 +1296,11 @@ mod tests {
         assert_eq!(r.tiling.workspace_of(back), Some("T"));
         assert_eq!(r.tiling.focused_workspace, "1", "the workspace shown does not change");
         assert!(fx.iter().any(|e| matches!(e, Effect::Log(l) if l.contains("before the screen went away"))), "{fx:?}");
-        // Taken once: a later new window opens where you are.
+        // Taken once: a later new window with that title opens where you are.
         list_at(&mut r, vec![win(10), win(12)], unlocked + Duration::from_secs(3));
-        list_at(&mut r, vec![win(10), win(11), win(12)], unlocked + Duration::from_secs(4));
-        assert_eq!(r.tiling.workspace_of(window_with(&r, 11)), Some("1"));
+        let same_title = WindowInfo { title: "window 11".into(), ..win(13) };
+        list_at(&mut r, vec![win(10), same_title, win(12)], unlocked + Duration::from_secs(4));
+        assert_eq!(r.tiling.workspace_of(window_with(&r, 13)), Some("1"));
     }
 
     #[test]
@@ -1345,6 +1394,257 @@ mod tests {
         browser(&mut r, vec![win(20)], 20, t0 + Duration::from_secs(60));
         list_at(&mut r, vec![win(10), win(11)], t0 + Duration::from_secs(61));
         assert_eq!(r.tiling.workspace_of(window_with(&r, 11)), Some("T"));
+    }
+
+    /// Where windows 10 (WindowId 1) and 11 (WindowId 2) of app 1 are.
+    fn homes(r: &Reactor) -> (Option<&str>, Option<&str>) {
+        let of = |n| r.model.by_native.get(&(1, n)).and_then(|id| r.tiling.workspace_of(*id));
+        (of(10), of(11))
+    }
+
+    fn secs(s: f64) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(s)
+    }
+
+    /// `browser_in_front` watching a fullscreen video since `t0`.
+    fn watching_a_video(t0: Instant) -> Reactor {
+        let mut r = browser_in_front();
+        browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(20) }], 20, t0);
+        assert!(r.away());
+        r
+    }
+
+    /// The log of 2026-12-20 17:58:35: Ghostty, Slack and Finder "closed" 6 ms
+    /// after a video left fullscreen, and came back 5 s later, all on the
+    /// focused workspace.
+    #[test]
+    fn empty_lists_right_after_a_fullscreen_video_close_nothing() {
+        let t0 = Instant::now();
+        let mut r = watching_a_video(t0);
+        let left = t0 + secs(60.0);
+        let fx = browser(&mut r, vec![win(20)], 20, left);
+        assert!(fx.iter().any(|e| matches!(e, Effect::WakeAfter(_))), "{fx:?}");
+        // The Space is still changing: nobody lists anything.
+        list_at(&mut r, vec![], left + secs(0.006));
+        r.handle_at(Input::Snapshot { pid: 2, result: Ok(AppSnapshot::default()) }, left + secs(0.007));
+        assert_eq!(homes(&r), (Some("1"), Some("T")));
+        assert_eq!(r.tiling.focused_workspace, "1");
+        browser(&mut r, vec![win(20)], 20, left + secs(0.5));
+        // Settled: every app is asked again, and frames are repaired.
+        assert!(r.handle_at(Input::Tick, left + secs(2.1)).contains(&Effect::RescanAll));
+        assert!(!r.handle_at(Input::Tick, left + secs(2.2)).contains(&Effect::RescanAll), "asked once");
+        list_at(&mut r, vec![win(10), win(11)], left + secs(2.3));
+        assert_eq!(homes(&r), (Some("1"), Some("T")));
+        assert_eq!(r.model.by_native[&(1, 11)], WindowId(2), "the same window all along");
+    }
+
+    /// In that log the list that ended fullscreen already missed the browser's
+    /// other window.
+    #[test]
+    fn the_list_that_ends_a_fullscreen_video_closes_nothing() {
+        let mut r = browser_in_front();
+        let t0 = Instant::now();
+        browser(&mut r, vec![win(20), win(21)], 20, t0);
+        let other = r.model.by_native[&(2, 21)];
+        browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(20) }], 20, t0 + secs(1.0));
+        browser(&mut r, vec![win(20)], 20, t0 + secs(60.0));
+        assert_eq!(r.model.by_native.get(&(2, 21)), Some(&other));
+    }
+
+    /// Switching workspaces while macOS still changes Space: the app does not
+    /// list the window to move, so the move is asked for again.
+    #[test]
+    fn a_move_missed_while_the_screen_settles_is_made_afterwards() {
+        let t0 = Instant::now();
+        let mut r = watching_a_video(t0);
+        let left = t0 + secs(60.0);
+        browser(&mut r, vec![win(20)], 20, left);
+        let (_, fx) = r.run_at(&crate::command::parse("workspace T").unwrap(), left + secs(0.2));
+        let shown = *writes(&fx).iter().find(|(n, _)| *n == 11).expect("asked to come on screen");
+        // Focus arrives there; the app lists no window yet.
+        r.handle_at(Input::AppActivated(1), left + secs(0.3));
+        let unlisted = AppSnapshot { focused: Some(11), ..Default::default() };
+        r.handle_at(Input::Snapshot { pid: 1, result: Ok(unlisted) }, left + secs(0.4));
+        assert!(writes(&r.handle_at(Input::Tick, left + secs(1.0))).is_empty());
+        assert_eq!(r.tiling.focused_workspace, "T");
+        let fx = r.handle_at(Input::Tick, left + secs(2.1));
+        assert!(writes(&fx).contains(&shown), "{fx:?}");
+    }
+
+    #[test]
+    fn a_window_closed_while_the_screen_settles_goes_once_it_has() {
+        let t0 = Instant::now();
+        let mut r = watching_a_video(t0);
+        let left = t0 + secs(60.0);
+        browser(&mut r, vec![win(20)], 20, left);
+        list_at(&mut r, vec![win(10)], left + secs(1.0));
+        assert_eq!(homes(&r), (Some("1"), Some("T")), "not believed yet");
+        assert!(r.handle_at(Input::Tick, left + secs(2.1)).contains(&Effect::RescanAll));
+        list_at(&mut r, vec![win(10)], left + secs(2.2));
+        assert_eq!(homes(&r), (Some("1"), None));
+    }
+
+    #[test]
+    fn a_mac_slower_than_the_settle_time_still_gets_its_windows_back() {
+        let t0 = Instant::now();
+        let mut r = watching_a_video(t0);
+        let left = t0 + secs(60.0);
+        browser(&mut r, vec![win(20)], 20, left);
+        r.handle_at(Input::Tick, left + secs(2.1));
+        // Still nothing listed: now the windows are taken for closed.
+        list_at(&mut r, vec![], left + secs(2.2));
+        assert_eq!(homes(&r), (None, None));
+        list_at(&mut r, vec![win(10), win(11)], left + secs(7.0));
+        assert_eq!(homes(&r), (Some("1"), Some("T")));
+    }
+
+    /// Closed for real soon after the video, then a new window with the same
+    /// title ("New Tab"): that one opens where you are.
+    #[test]
+    fn a_new_window_with_the_title_of_one_just_closed_opens_where_you_are() {
+        let t0 = Instant::now();
+        let mut r = watching_a_video(t0);
+        let left = t0 + secs(60.0);
+        browser(&mut r, vec![win(20)], 20, left);
+        r.handle_at(Input::Tick, left + secs(2.1));
+        list_at(&mut r, vec![win(10)], left + secs(3.0));
+        assert_eq!(homes(&r), (Some("1"), None));
+        list_at(&mut r, vec![win(10), WindowInfo { title: "window 11".into(), ..win(31) }], left + secs(4.0));
+        assert_eq!(r.tiling.workspace_of(window_with(&r, 31)), Some("1"));
+    }
+
+    /// The log of 2026-12-22 00:23:45: the browser stopped listing its window
+    /// for 8 ms as the video went fullscreen, and Fract had moved to another
+    /// workspace by the time it was back.
+    #[test]
+    fn a_window_that_blinks_as_it_goes_fullscreen_keeps_its_workspace() {
+        let mut r = browser_in_front();
+        cmd(&mut r, "workspace T");
+        cmd(&mut r, "workspace 1");
+        let id = r.model.by_native[&(2, 20)];
+        r.run_on(&crate::command::parse("move-node-to-workspace 2").unwrap(), Instant::now(), Some(id)).0.unwrap();
+        assert_eq!(r.tiling.focused_workspace, "1");
+        let t0 = Instant::now();
+        r.handle_at(Input::Snapshot { pid: 2, result: Ok(AppSnapshot::default()) }, t0);
+        assert!(!r.model.by_native.contains_key(&(2, 20)));
+        browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(20) }], 20, t0 + secs(0.008));
+        assert_eq!(r.tiling.workspace_of(r.model.by_native[&(2, 20)]), Some("2"));
+    }
+
+    /// Command-Tab from a fullscreen video to another app and back: the video
+    /// stays in its own Space, unlisted, for as long as you are away.
+    #[test]
+    fn a_fullscreen_window_left_in_its_space_keeps_its_workspace() {
+        let mut r = browser_in_front();
+        let id = r.model.by_native[&(2, 20)];
+        r.run_on(&crate::command::parse("move-node-to-workspace 2").unwrap(), Instant::now(), Some(id)).0.unwrap();
+        let t0 = Instant::now();
+        browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(20) }], 20, t0);
+        r.handle_at(Input::AppActivated(1), t0 + secs(10.0));
+        assert!(!r.away());
+        r.handle_at(Input::Tick, t0 + secs(12.1));
+        r.handle_at(Input::Snapshot { pid: 2, result: Ok(AppSnapshot::default()) }, t0 + secs(12.2));
+        assert!(!r.model.by_native.contains_key(&(2, 20)));
+        // Ten minutes later, back to the video, then out of fullscreen.
+        r.handle_at(Input::AppActivated(2), t0 + secs(600.0));
+        browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(20) }], 20, t0 + secs(600.1));
+        browser(&mut r, vec![win(20)], 20, t0 + secs(700.0));
+        assert_eq!(r.tiling.workspace_of(r.model.by_native[&(2, 20)]), Some("2"));
+        // Left in its Space again: remembered until the app quits.
+        browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(20) }], 20, t0 + secs(800.0));
+        r.handle_at(Input::AppActivated(1), t0 + secs(801.0));
+        r.handle_at(Input::Snapshot { pid: 2, result: Ok(AppSnapshot::default()) }, t0 + secs(804.0));
+        r.handle_at(Input::Tick, t0 + secs(900.0));
+        assert!(r.vanished.iter().any(|v| v.pid == 2));
+        r.handle_at(Input::AppTerminated(2), t0 + secs(901.0));
+        assert!(r.vanished.iter().all(|v| v.pid != 2));
+    }
+
+    /// The log of 2026-12-21 18:05:14: Ghostty listed its window 90 ms before
+    /// macOS announced the unlock, and it landed on the focused workspace.
+    #[test]
+    fn a_window_back_just_before_the_unlock_keeps_its_workspace() {
+        let mut r = one_window_elsewhere();
+        let t0 = Instant::now();
+        list_at(&mut r, vec![win(10)], t0);
+        r.handle_at(Input::ScreenLocked(true), t0 + secs(0.1));
+        list_at(&mut r, vec![win(10), win(11)], t0 + secs(1800.0));
+        r.handle_at(Input::ScreenLocked(false), t0 + secs(1800.09));
+        assert_eq!(homes(&r), (Some("1"), Some("T")));
+    }
+
+    /// The log of 2026-12-22 05:35:47: Ghostty listed nothing 60 ms after the
+    /// unlock.
+    #[test]
+    fn empty_lists_right_after_the_unlock_close_nothing() {
+        let mut r = one_window_elsewhere();
+        let t0 = Instant::now();
+        r.handle_at(Input::ScreenLocked(true), t0);
+        let unlocked = t0 + secs(60.0);
+        r.handle_at(Input::ScreenLocked(false), unlocked);
+        list_at(&mut r, vec![], unlocked + secs(0.06));
+        list_at(&mut r, vec![win(10), win(11)], unlocked + secs(0.08));
+        assert_eq!(homes(&r), (Some("1"), Some("T")));
+        assert_eq!(r.model.by_native[&(1, 11)], WindowId(2));
+    }
+
+    /// The log of 2026-12-23 12:00: Edge restarted with two windows. The first
+    /// went to its workspace, the second to S, where Slack was in use.
+    #[test]
+    fn every_window_of_a_launching_app_goes_where_the_app_was() {
+        let t0 = Instant::now();
+        let start = |t0: Instant| {
+            let mut r = tiling();
+            r.tiling.hint_store.apps.insert("com.example.app2".into(), "4".into());
+            cmd(&mut r, "workspace 1");
+            r.handle_at(Input::AppLaunched(app(2, AppPolicy::Regular)), t0);
+            r
+        };
+        let list2 = |r: &mut Reactor, natives: &[u32], now| {
+            let windows = natives.iter().map(|n| at(*n, 0.0)).collect();
+            r.handle_at(Input::Snapshot { pid: 2, result: Ok(AppSnapshot { windows, ..Default::default() }) }, now);
+        };
+        let ws = |r: &Reactor, n| r.tiling.workspace_of(r.model.by_native[&(2, n)]).map(String::from);
+        let mut r = start(t0);
+        list2(&mut r, &[20], t0 + secs(5.0));
+        list2(&mut r, &[20, 21], t0 + secs(10.4));
+        assert_eq!((ws(&r, 20).as_deref(), ws(&r, 21).as_deref()), (Some("4"), Some("4")));
+        // A dialog opens where you are, not on the app's rule workspace.
+        r.set_config(Config::parse("[apps]\n'com.example.app2' = 6\n").unwrap());
+        let dialog = WindowInfo { subrole: Some("AXDialog".into()), ..at(29, 0.0) };
+        let windows = vec![at(20, 0.0), at(21, 0.0), dialog];
+        r.handle_at(
+            Input::Snapshot { pid: 2, result: Ok(AppSnapshot { windows, ..Default::default() }) },
+            t0 + secs(11.0),
+        );
+        assert_eq!(r.model.windows[&r.model.by_native[&(2, 29)]].effective_class(), Class::Float);
+        assert_eq!(ws(&r, 29).as_deref(), Some("1"));
+        // Coming to the front again is not a launch: Cmd-N opens where you are.
+        r.handle_at(Input::AppLaunched(app(2, AppPolicy::Regular)), t0 + secs(60.0));
+        r.handle_at(Input::AppActivated(2), t0 + secs(60.0));
+        list2(&mut r, &[20, 21, 22], t0 + secs(61.0));
+        assert_eq!(ws(&r, 22).as_deref(), Some("1"));
+
+        // Just launched, but you left its window for an empty workspace and
+        // press Cmd-N there: the window opens there.
+        let mut r = start(t0);
+        list2(&mut r, &[20], t0 + secs(1.0));
+        r.handle_at(Input::AppActivated(2), t0 + secs(1.1));
+        browser(&mut r, vec![at(20, 0.0)], 20, t0 + secs(1.2));
+        r.handle_at(Input::Tick, t0 + secs(1.4));
+        assert_eq!(r.tiling.focused_workspace, "4");
+        r.run_at(&crate::command::parse("workspace 7").unwrap(), t0 + secs(3.0)).0.unwrap();
+        browser(&mut r, vec![at(20, 0.0), at(21, 0.0)], 21, t0 + secs(4.0));
+        assert_eq!(ws(&r, 21).as_deref(), Some("7"));
+
+        // Launched from an empty workspace, two windows 50 ms apart: Fract has
+        // not shown their workspace yet, and both still go there.
+        let mut r = start(t0);
+        r.run_at(&crate::command::parse("workspace 7").unwrap(), t0).0.unwrap();
+        r.handle_at(Input::AppActivated(2), t0 + secs(0.9));
+        browser(&mut r, vec![at(20, 0.0)], 20, t0 + secs(1.0));
+        browser(&mut r, vec![at(20, 0.0), at(21, 0.0)], 21, t0 + secs(1.05));
+        assert_eq!((ws(&r, 20).as_deref(), ws(&r, 21).as_deref()), (Some("4"), Some("4")));
     }
 
     /// Fract's own time per command with 30 windows in 5 apps, from command
@@ -1937,12 +2237,13 @@ mod tests {
         assert_eq!(ws_of(&r, 1, 14).as_deref(), Some("8"));
 
         // App 2 launches for the first time: its rule places it.
-        let launch = |r: &mut Reactor, pid: i32, natives: &[u32]| {
+        let launch_at = |r: &mut Reactor, pid: i32, natives: &[u32], now: Instant| {
             let info = AppInfo { bundle_id: Some("com.example.app2".into()), ..app(pid, AppPolicy::Regular) };
-            r.handle(Input::AppLaunched(info));
+            r.handle_at(Input::AppLaunched(info), now);
             let windows = natives.iter().map(|n| WindowInfo { frame: Some(SCREEN), ..win(*n) }).collect();
-            r.handle(Input::Snapshot { pid, result: Ok(AppSnapshot { windows, ..Default::default() }) });
+            r.handle_at(Input::Snapshot { pid, result: Ok(AppSnapshot { windows, ..Default::default() }) }, now);
         };
+        let launch = |r: &mut Reactor, pid: i32, natives: &[u32]| launch_at(r, pid, natives, Instant::now());
         launch(&mut r, 2, &[20]);
         assert_eq!(ws_of(&r, 2, 20).as_deref(), Some("6"));
         // Moved to 4 and quit, it comes back on 4: Fract remembers.
@@ -1953,8 +2254,8 @@ mod tests {
         r.handle(Input::AppTerminated(2));
         launch(&mut r, 3, &[30]);
         assert_eq!(ws_of(&r, 3, 30).as_deref(), Some("4"));
-        // Its next window opens where you are.
-        launch(&mut r, 3, &[30, 31]);
+        // Once it has started, its next window opens where you are.
+        launch_at(&mut r, 3, &[30, 31], Instant::now() + std::time::Duration::from_secs(21));
         assert_eq!(ws_of(&r, 3, 31).as_deref(), Some(r.tiling.focused_workspace.as_str()));
 
         // A floating app has no remembered workspace: it opens where you are.

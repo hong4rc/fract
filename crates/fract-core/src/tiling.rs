@@ -169,7 +169,8 @@ impl HintStore {
 /// How many hints are kept.
 const MAX_HINTS: usize = 300;
 
-/// How long after an app's launch its first window counts as the launch's.
+/// How long after an app's launch its windows count as the launch's (Edge
+/// showed its second one 10.4 s after its launch).
 const LAUNCH_WINDOW: Duration = Duration::from_secs(20);
 
 /// How often the hints file is written at most while tiling runs.
@@ -380,8 +381,12 @@ pub struct Tiling {
     /// leave every other window alone (`fract daemon --only-pid <pid>`).
     pub only_pids: Option<HashSet<i32>>,
     hints_saved_at: Option<Instant>,
-    /// Apps launched lately that have shown no window yet, with when.
+    /// Apps launched or brought to the front lately that have shown no window
+    /// yet, with when.
     launches: HashMap<i32, Instant>,
+    /// Apps that started lately, with when: all the windows they open at
+    /// first are the ones they had.
+    started: HashMap<i32, Instant>,
     /// New windows that are an old one back (lost as the screen locked or a
     /// window went fullscreen), and
     /// the workspace that one was on. Taken when the window is placed.
@@ -460,6 +465,7 @@ impl Tiling {
             only_pids: None,
             hints_saved_at: None,
             launches: HashMap::new(),
+            started: HashMap::new(),
             returning: HashMap::new(),
             hints_dirty: false,
             last_journal: None,
@@ -872,10 +878,12 @@ impl Tiling {
         // windows back where they were: by title, else where the app was last
         // used. A workspace rule counts only before Fract has seen the app,
         // except a rule that picks the window by its title.
-        let launching = !at_start && !has_other && self.just_launched(pid);
+        //
         // A floating window (Finder, a utility) opens where you are: only
         // tiled windows have a remembered workspace.
         let floats = model.windows.get(&id).is_some_and(|w| w.effective_class() == Class::Float);
+        let launching = !at_start
+            && if has_other { !floats && self.reopening_windows(model, pid) } else { self.just_launched(pid) };
         let remembered = bundle.as_ref().and_then(|b| self.hint_store.apps.get(b)).filter(|_| !floats).cloned();
         let hinted = || {
             let key = (bundle.clone()?, self.hint_store.title_hash(&title));
@@ -910,11 +918,32 @@ impl Tiling {
         })
     }
 
-    /// An app was launched: its first window, if it comes within
-    /// `LAUNCH_WINDOW`, goes where the app was last used.
-    pub fn app_launched(&mut self, pid: i32, now: Instant) {
+    /// An app was launched (`started`: it was not running before) or came to
+    /// the front: its first window, if it comes within `LAUNCH_WINDOW`, goes
+    /// where the app was last used.
+    pub fn app_launched(&mut self, pid: i32, started: bool, now: Instant) {
         self.launches.retain(|_, at| now.duration_since(*at) < LAUNCH_WINDOW);
         self.launches.insert(pid, now);
+        self.started.retain(|_, at| now.duration_since(*at) < LAUNCH_WINDOW);
+        if started {
+            self.started.insert(pid, now);
+        }
+    }
+
+    /// Whether one more window of this app is one it had before it quit: a
+    /// browser reopens several, seconds apart, while you may already be on
+    /// another workspace. Not when you left the app's window for an empty
+    /// workspace: the app is still in front, so that is Cmd-N.
+    fn reopening_windows(&self, model: &Model, pid: i32) -> bool {
+        let here_is_empty = self.workspaces.get(&self.focused_workspace).is_none_or(Workspace::is_empty);
+        // Focus on a window about to be shown is the launch itself.
+        let left_its_window = self.mac_focus_before.is_some_and(|held| {
+            model.windows.get(&held).is_some_and(|w| w.pid == pid)
+                && self.home.get(&held).is_some_and(|ws| !self.visible(ws))
+                && self.deferred_show.is_none_or(|(id, _, _)| id != held)
+        });
+        !(here_is_empty && left_its_window)
+            && self.started.get(&pid).is_some_and(|at| self.now.duration_since(*at) < LAUNCH_WINDOW)
     }
 
     fn just_launched(&mut self, pid: i32) -> bool {

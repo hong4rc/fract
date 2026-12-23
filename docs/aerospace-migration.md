@@ -91,9 +91,10 @@ Fract additions:
 - The short form: `keyboard`, `gaps = <n>`, `[workspaces]`, `[apps]` and `[keys]` (see the
   [README](../README.md#configure)), and `fract tidy-config`.
 - Built-in window rules: small Apple utilities float, and browsers' sign-in, sign-up and consent windows float.
-- New windows open on the focused workspace, and an app you launch opens on the workspace where you last used it
-  (Fract remembers each app's workspace in its hints file; floating apps such as Finder open where you are). A rule that sends an app to a workspace counts only the
-  first time Fract sees the app; a rule that picks windows by title still places them. AeroSpace moves every new
+- New windows open on the focused workspace, and an app you launch opens on the workspace where you last used it,
+  with every window it reopens in its first 20 seconds, even if you are on another workspace by then (Fract remembers
+  each app's workspace in its hints file; floating apps such as Finder open where you are). A rule that sends an app to
+  a workspace counts only the first time Fract sees the app; a rule that picks windows by title still places them. AeroSpace moves every new
   window by its rules, so Cmd-N in a terminal you moved elsewhere opened the new window on the rule's workspace.
 - A Colemak keyboard (set in macOS, or `keyboard = "colemak"`) also moves the built-in direction keys to `h n e i`,
   as long as the config has no `[mode]` tables of its own.
@@ -111,7 +112,8 @@ Fract additions:
 - After a restart of the Mac, windows go back to their workspaces by app and title when tiling starts.
 - Locking the screen or watching a video in macOS fullscreen keeps every window on its workspace. macOS lists only
   the windows of the Space on screen, so the other windows seem to close; Fract keeps them, and a window that comes
-  back as a new one afterwards returns to the workspace it was on.
+  back as a new one afterwards returns to the workspace it was on. For 2 seconds after you unlock or leave fullscreen,
+  while macOS still changes Space, a window you close leaves its place empty until those 2 seconds are over.
 - `command-line-titles = false` keeps window titles out of `list-windows`, `tree`, `subscribe` and `debug-window`
   (macOS shows titles only to apps it trusts; by default Fract passes them on to any program of yours that asks).
 - Logging out, restarting or shutting down brings parked windows back first, and at the next start Fract brings back

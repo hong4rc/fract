@@ -182,6 +182,19 @@ check "layout floating takes the window out of the tiles" \
   "([.[] | select(.id != $F_ID) | select(on_screen(.frame))] | length == 1 and all(.[]; near(.frame.width; \$v.width))) and ([.[] | select(.id == $F_ID)][0].frame | near(.width; \$v.width / 2))"
 run layout tiling
 
+# macOS fullscreen and back: macOS lists no window while it changes Space, and
+# each window must still be the same one on its own workspace afterwards. The
+# wait is longer than the settle time and the 5-second safety rescan.
+places() { wins | jq -c '[.[] | {id, workspace}] | sort_by(.id)'; }
+BEFORE=$(places)
+FS=$(focused_id)
+run macos-native-fullscreen on --window-id "$FS"
+check "a window goes into macOS fullscreen" "[.[] | select(.id == $FS)][0].fullscreen"
+sleep 3
+run macos-native-fullscreen off --window-id "$FS"
+sleep 9
+check "after fullscreen every window is on its own workspace" "([.[] | {id, workspace}] | sort_by(.id)) == $BEFORE"
+
 # Crash safety: kill -9 while a window is parked; the restart brings it back.
 C=$(focused_id)
 run move-node-to-workspace 9
