@@ -64,20 +64,24 @@ SERVICE="gui/$(id -u)/dev.fract.Fract"
 SERVICE_PLIST="$HOME/Library/LaunchAgents/dev.fract.Fract.plist"
 SERVICE_WAS_LOADED=""
 
-# The launchd service would ignore the test daemon's options and manage every
-# window, so it is unloaded for the run and loaded again at the end.
+# Your everyday daemon stops for the run and starts again at the end. The
+# launchd service is unloaded: it would ignore the test daemon's options and
+# manage every window.
 unload_service() {
-  launchctl print "$SERVICE" >/dev/null 2>&1 || return 0
-  SERVICE_WAS_LOADED=1
-  launchctl bootout "$SERVICE"
+  if launchctl print "$SERVICE" >/dev/null 2>&1; then
+    SERVICE_WAS_LOADED=1
+    launchctl bootout "$SERVICE"
+  else
+    bash "$ROOT/scripts/run-daemon.sh" --stop >/dev/null
+  fi
   for _ in $(seq 50); do pgrep -f "Fract.app/Contents/MacOS/fract daemon" >/dev/null || break; sleep 0.1; done
   # The layout your daemon just saved: the test daemon would overwrite it.
   if [[ -f $HINTS ]]; then cp -p "$HINTS" "$HINTS.e2e"; fi
 }
 reload_service() {
-  [[ -n $SERVICE_WAS_LOADED ]] || return 1
   bash "$ROOT/scripts/run-daemon.sh" --stop >/dev/null 2>&1 || true
   if [[ -f $HINTS.e2e ]]; then mv -f "$HINTS.e2e" "$HINTS"; fi
+  [[ -n $SERVICE_WAS_LOADED ]] || return 1
   launchctl bootstrap "gui/$(id -u)" "$SERVICE_PLIST"
 }
 
@@ -196,22 +200,23 @@ check "layout floating takes the window out of the tiles" \
 run layout tiling
 
 # macOS fullscreen and back: macOS lists no window while it changes Space, and
-# each window must still be the same one on its own workspace afterwards. The
-# wait is longer than the settle time and the 5-second safety rescan.
-places() { wins | jq -c '[.[] | {id, workspace}] | sort_by(.id)'; }
-BEFORE=$(places)
-FS=$(focused_id)
-run macos-native-fullscreen on --window-id "$FS"
-check "a window goes into macOS fullscreen" "[.[] | select(.id == $FS)][0].fullscreen"
-sleep 3
-run macos-native-fullscreen off --window-id "$FS"
+# each window must still be on its own workspace afterwards. Named by macOS's
+# window number: Fract's own id can change on the way in. Left within 5
+# seconds, before the safety rescan: only then did windows get lost. The wait
+# at the end is longer than the settle time and that rescan.
+HOMES='([.[] | {n: ."native-id", workspace}] | sort_by(.n))'
+BEFORE=$(wins | jq -c "$HOMES")
+FS=$(wins | jq '[.[] | select(.focused)][0]."native-id"')
+fs_id() { wins | jq -r ".[] | select(.\"native-id\" == $FS) | .id"; }
+run macos-native-fullscreen on --window-id "$(fs_id)"
+check "a window goes into macOS fullscreen" "any(.[]; .\"native-id\" == $FS and .fullscreen)"
+sleep 1
+run macos-native-fullscreen off --window-id "$(fs_id)"
 sleep 9
-check "after fullscreen every window is on its own workspace" "([.[] | {id, workspace}] | sort_by(.id)) == $BEFORE"
+check "after fullscreen every window is on its own workspace" "$HOMES == $BEFORE"
 
 # A start behind a fullscreen window finds none of the others, as one while
 # the screen is locked does. It must wait, or it takes them for new windows.
-HOMES='([.[] | {n: ."native-id", workspace}] | sort_by(.n))'
-BEFORE=$(wins | jq -c "$HOMES")
 echo >&3
 check "test window 1 goes into fullscreen by itself" 'any(.[]; .fullscreen)'
 sleep 2
@@ -219,9 +224,11 @@ run quit
 for _ in $(seq 50); do [[ -z $(daemon_pid) ]] && break; sleep 0.1; done
 start_daemon
 enable
-sleep 2
+sleep 3
+WAITS=$("$F" ping | jq '.enabled == false')
+check "a start behind a fullscreen window waits" "$WAITS"
 echo >&3
-sleep 8
+sleep 10
 check "a start behind a fullscreen window puts every window back" "$HOMES == $BEFORE"
 
 # Crash safety: kill -9 while a window is parked; the restart brings it back.

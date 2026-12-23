@@ -127,6 +127,10 @@ pub struct Reactor {
     back_at: Option<Instant>,
     /// Every app is still to be asked again once the screen has settled.
     settle_scan_due: bool,
+    /// The apps that have not answered that scan yet.
+    settle_answers_due: HashSet<i32>,
+    /// The apps whose last list had a window in native fullscreen.
+    lists_fullscreen: HashSet<i32>,
 }
 
 /// A managed window that disappeared from its app's list. Apps list only the
@@ -171,6 +175,10 @@ const RETURN_AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(
 /// is asked again, and that answer is believed.
 const SCREEN_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a start waits for the apps to answer that last question; an app
+/// that hangs must not hold it back.
+const SETTLE_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The rule that floats a standard window without a fullscreen button.
 const FIXED_SIZE_RULE: &str = "fixed-size-window";
 
@@ -202,6 +210,8 @@ impl Reactor {
             vanished: Vec::new(),
             back_at: None,
             settle_scan_due: false,
+            settle_answers_due: HashSet::new(),
+            lists_fullscreen: HashSet::new(),
         }
     }
 
@@ -210,9 +220,17 @@ impl Reactor {
         self.login_window_in_front || self.lock_announced
     }
 
-    /// The focused window is in native fullscreen, on a Space of its own.
+    /// A window in native fullscreen, on a Space of its own, covers the
+    /// managed one: the focused window, or, while the app in front has no
+    /// tiled window on screen (a launcher or a password prompt over a video),
+    /// any window that is listed as fullscreen. With several displays that second one may
+    /// cover another display, so only the focused window counts there.
     fn fullscreen_in_front(&self) -> bool {
-        self.model.focused_window().and_then(|id| self.model.windows.get(&id)).is_some_and(|w| w.info.fullscreen)
+        match self.model.focused_window().and_then(|id| self.model.windows.get(&id)) {
+            Some(w) if w.info.fullscreen => true,
+            Some(w) if w.class == Class::Tile => false,
+            _ => self.tiling.monitors.len() == 1 && !self.lists_fullscreen.is_empty(),
+        }
     }
 
     /// The Space Fract manages is not on screen (locked, or a fullscreen
@@ -228,10 +246,13 @@ impl Reactor {
     }
 
     /// Whether the apps' window lists can be believed: the screen is not
-    /// away, and has settled since it came back. A start before that would
-    /// find no window to put back on its workspace.
+    /// away, has settled since it came back, and every app has been asked
+    /// again. A start before that would find no window to put back on its
+    /// workspace.
     pub fn lists_are_true(&self, now: Instant) -> bool {
-        !self.away() && !self.back_within(SCREEN_SETTLE, now)
+        let settled = !self.settle_scan_due && !self.back_within(SCREEN_SETTLE, now);
+        let answered = self.settle_answers_due.is_empty() || !self.back_within(SCREEN_SETTLE + SETTLE_ANSWER_WAIT, now);
+        !self.away() && settled && answered
     }
 
     pub fn handle(&mut self, input: Input) -> Vec<Effect> {
@@ -245,6 +266,9 @@ impl Reactor {
         let mut repair = false;
         let was_locked = self.locked();
         let was_away = self.away();
+        if let Input::Snapshot { pid, .. } | Input::AppTerminated(pid) = &input {
+            self.settle_answers_due.remove(pid);
+        }
         match input {
             Input::ScreenLocked(locked) => self.lock_announced = locked,
             Input::Screens(screens) if screens.is_empty() && !self.tiling.monitors.is_empty() => {
@@ -355,6 +379,7 @@ impl Reactor {
                 }
                 self.back_at = None;
                 self.settle_scan_due = false;
+                self.settle_answers_due.clear();
                 // Windows that "closed" just before went with the screen.
                 self.vanished.retain(|v| v.remembered(now));
                 for v in self.vanished.iter_mut().filter(|v| v.until.is_some_and(|until| now < until)) {
@@ -378,7 +403,9 @@ impl Reactor {
         }
         if self.settle_scan_due && !self.back_within(SCREEN_SETTLE, now) {
             self.settle_scan_due = false;
+            self.settle_answers_due = self.model.apps.keys().copied().collect();
             fx.push(Effect::RescanAll);
+            fx.push(Effect::WakeAfter(SETTLE_ANSWER_WAIT + std::time::Duration::from_millis(10)));
             // Moves asked for meanwhile missed the windows apps did not list.
             repair = true;
         }
@@ -705,6 +732,7 @@ impl Reactor {
     fn terminated(&mut self, pid: i32, fx: &mut Vec<Effect>) {
         self.dormant.remove(&pid);
         self.vanished.retain(|v| v.pid != pid);
+        self.lists_fullscreen.remove(&pid);
         let Some(app) = self.model.apps.remove(&pid) else { return };
         let gone: Vec<_> = self.model.windows_of(pid).map(|w| (w.id, w.info.native_id)).collect();
         for (id, native) in gone {
@@ -745,6 +773,11 @@ impl Reactor {
         app.hidden = snap.hidden;
         app.focused = snap.focused;
         app.without_id = snap.without_id;
+        if snap.windows.iter().any(|w| w.fullscreen) {
+            self.lists_fullscreen.insert(pid);
+        } else {
+            self.lists_fullscreen.remove(&pid);
+        }
         let (name, bundle_id, policy, hidden) =
             (app.info.name.clone(), app.info.bundle_id.clone(), app.info.policy, app.hidden);
         if app_changed {
@@ -1620,10 +1653,109 @@ mod tests {
         assert!(!r.lists_are_true(unlocked), "no app has answered yet");
         list_at(&mut r, vec![at(10, 0.0)], unlocked + secs(0.5));
         let settled = unlocked + secs(2.1);
-        r.handle_at(Input::Tick, settled);
+        assert!(!r.lists_are_true(settled), "the apps are still to be asked again");
+        let fx = r.handle_at(Input::Tick, settled);
+        assert!(fx.contains(&Effect::RescanAll));
+        assert!(!r.lists_are_true(settled), "asked again, not answered yet");
+        list_at(&mut r, vec![at(10, 0.0)], settled + secs(0.1));
+        let settled = settled + secs(0.1);
         assert!(r.lists_are_true(settled));
         r.run_at(&Command::Enable(crate::command::Toggle::On), settled).0.unwrap();
         assert_eq!(homes(&r).0, Some("4"));
+    }
+
+    /// An app that hangs must not hold the start back for good.
+    #[test]
+    fn a_start_after_unlocking_does_not_wait_for_an_app_that_never_answers() {
+        let mut r = before_the_start();
+        let t0 = Instant::now();
+        r.handle_at(Input::AppLaunched(app(1, AppPolicy::Regular)), t0);
+        r.handle_at(Input::ScreenLocked(true), t0);
+        r.handle_at(Input::ScreenLocked(false), t0 + secs(1.0));
+        let fx = r.handle_at(Input::Tick, t0 + secs(3.1));
+        assert!(!r.lists_are_true(t0 + secs(3.2)));
+        assert!(fx.iter().any(|e| matches!(e, Effect::WakeAfter(d) if *d >= secs(3.0))), "looks again by itself");
+        assert!(r.lists_are_true(t0 + secs(6.2)));
+    }
+
+    /// App 1 has windows 10 and 11, and shows 10 in fullscreen. App 2, in
+    /// front, has `front` on screen.
+    fn fullscreen_behind(front: Vec<WindowInfo>, t0: Instant) -> Reactor {
+        let mut r = before_the_start();
+        r.handle_at(Input::AppLaunched(app(1, AppPolicy::Regular)), t0);
+        r.handle_at(Input::AppLaunched(app(2, AppPolicy::Regular)), t0);
+        list_at(&mut r, vec![at(10, 0.0), at(11, 0.0)], t0);
+        r.run_at(&Command::Enable(crate::command::Toggle::On), t0).0.unwrap();
+        r.handle_at(Input::AppActivated(2), t0);
+        list_at(&mut r, vec![WindowInfo { fullscreen: true, ..at(10, 0.0) }, at(11, 0.0)], t0 + secs(1.0));
+        let focused = front.first().map(|w| w.native_id);
+        let result = Ok(AppSnapshot { windows: front, focused, ..Default::default() });
+        r.handle_at(Input::Snapshot { pid: 2, result }, t0 + secs(1.1));
+        r
+    }
+
+    /// The live test of 2026-12-23 21:46:41: the window in fullscreen was not
+    /// the focused one, and Fract started with that window alone.
+    #[test]
+    fn a_start_behind_a_fullscreen_window_waits_also_when_another_app_is_in_front() {
+        let mut r = before_the_start();
+        let t0 = Instant::now();
+        r.handle_at(Input::AppLaunched(app(1, AppPolicy::Regular)), t0);
+        r.handle_at(Input::AppLaunched(app(2, AppPolicy::Regular)), t0);
+        r.handle_at(Input::AppActivated(2), t0);
+        r.handle_at(Input::Snapshot { pid: 2, result: Ok(AppSnapshot::default()) }, t0);
+        list_at(&mut r, vec![WindowInfo { fullscreen: true, ..at(10, 0.0) }], t0);
+        assert!(!r.lists_are_true(t0 + secs(60.0)));
+        list_at(&mut r, vec![at(10, 0.0), at(11, 0.0)], t0 + secs(61.0));
+        assert!(!r.lists_are_true(t0 + secs(61.0)), "the change of Space is not over");
+    }
+
+    #[test]
+    fn an_app_that_quits_in_fullscreen_does_not_hold_the_start_back() {
+        let t0 = Instant::now();
+        let mut r = fullscreen_behind(vec![], t0);
+        assert!(!r.lists_are_true(t0 + secs(60.0)));
+        r.handle_at(Input::AppTerminated(1), t0 + secs(60.0));
+        r.handle_at(Input::Tick, t0 + secs(62.1));
+        r.handle_at(Input::Snapshot { pid: 2, result: Ok(AppSnapshot::default()) }, t0 + secs(62.2));
+        assert!(r.lists_are_true(t0 + secs(62.2)));
+    }
+
+    #[test]
+    fn a_launcher_opened_over_a_fullscreen_video_closes_nothing() {
+        let t0 = Instant::now();
+        let floating = WindowInfo { subrole: Some("AXDialog".into()), ..at(30, 0.0) };
+        let ignored = WindowInfo { frame: at(30, 0.0).frame, native_id: 30, ..Default::default() };
+        for (front, class) in
+            [(vec![], None), (vec![floating], Some(Class::Float)), (vec![ignored], Some(Class::Ignore))]
+        {
+            let mut r = fullscreen_behind(front, t0);
+            assert_eq!(r.model.focused_window().map(|id| r.model.windows[&id].class), class);
+            for s in [5.0, 30.0, 60.0] {
+                list_at(&mut r, vec![WindowInfo { fullscreen: true, ..at(10, 0.0) }], t0 + secs(s));
+            }
+            assert!(homes(&r).1.is_some(), "window 11 is only off screen");
+        }
+    }
+
+    #[test]
+    fn a_window_closed_on_the_ordinary_space_closes_although_another_is_in_fullscreen() {
+        let t0 = Instant::now();
+        let mut r = fullscreen_behind(vec![at(20, 0.0)], t0);
+        list_at(&mut r, vec![], t0 + secs(5.0));
+        assert_eq!(homes(&r), (None, None));
+    }
+
+    /// A fullscreen video on one display hides nothing on the other.
+    #[test]
+    fn with_two_displays_a_fullscreen_window_does_not_keep_closed_windows() {
+        let t0 = Instant::now();
+        let mut r = fullscreen_behind(vec![], t0);
+        let right = Rect { x: SCREEN.width, ..SCREEN };
+        r.handle_at(Input::Screens(vec![screen(1, SCREEN), screen(2, right)]), t0 + secs(2.0));
+        r.handle_at(Input::Tick, t0 + secs(5.0));
+        list_at(&mut r, vec![WindowInfo { fullscreen: true, ..at(10, 0.0) }], t0 + secs(5.1));
+        assert_eq!(homes(&r).1, None);
     }
 
     #[test]
