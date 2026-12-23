@@ -35,7 +35,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fract-core",
  "fract-macos",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "fract-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "regex-lite",
  "serde",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "fract-macos"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2",
  "dispatch2",
