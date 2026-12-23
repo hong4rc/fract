@@ -131,6 +131,9 @@ pub struct Reactor {
     settle_answers_due: HashSet<i32>,
     /// The apps whose last list had a window in native fullscreen.
     lists_fullscreen: HashSet<i32>,
+    /// The apps whose focused window was not in their last list: it is on a
+    /// Space that is not on screen.
+    focus_off_screen: HashSet<i32>,
 }
 
 /// A managed window that disappeared from its app's list. Apps list only the
@@ -179,6 +182,9 @@ const SCREEN_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// that hangs must not hold it back.
 const SETTLE_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How many windows that disappeared are remembered; the oldest go first.
+const MAX_VANISHED: usize = 200;
+
 /// The rule that floats a standard window without a fullscreen button.
 const FIXED_SIZE_RULE: &str = "fixed-size-window";
 
@@ -212,6 +218,7 @@ impl Reactor {
             settle_scan_due: false,
             settle_answers_due: HashSet::new(),
             lists_fullscreen: HashSet::new(),
+            focus_off_screen: HashSet::new(),
         }
     }
 
@@ -223,12 +230,12 @@ impl Reactor {
     /// A window in native fullscreen, on a Space of its own, covers the
     /// managed one: the focused window, or, while the app in front has no
     /// tiled window on screen (a launcher or a password prompt over a video),
-    /// any window that is listed as fullscreen. With several displays that second one may
-    /// cover another display, so only the focused window counts there.
+    /// any window that is listed as fullscreen. With several displays that
+    /// one may cover another display, so only the focused window counts there.
     fn fullscreen_in_front(&self) -> bool {
         match self.model.focused_window().and_then(|id| self.model.windows.get(&id)) {
             Some(w) if w.info.fullscreen => true,
-            Some(w) if w.class == Class::Tile => false,
+            Some(w) if w.class == Class::Tile && !self.focus_off_screen.contains(&w.pid) => false,
             _ => self.tiling.monitors.len() == 1 && !self.lists_fullscreen.is_empty(),
         }
     }
@@ -409,6 +416,8 @@ impl Reactor {
             // Moves asked for meanwhile missed the windows apps did not list.
             repair = true;
         }
+        let too_many = self.vanished.len().saturating_sub(MAX_VANISHED);
+        self.vanished.drain(..too_many);
         self.tiling.lost = self.vanished.iter().map(|v| (v.pid, v.native_id, v.workspace.clone())).collect();
         if self.locked() {
             return fx; // nothing on screen can be trusted or moved
@@ -734,6 +743,7 @@ impl Reactor {
         self.dormant.remove(&pid);
         self.vanished.retain(|v| v.pid != pid);
         self.lists_fullscreen.remove(&pid);
+        self.focus_off_screen.remove(&pid);
         let Some(app) = self.model.apps.remove(&pid) else { return };
         let gone: Vec<_> = self.model.windows_of(pid).map(|w| (w.id, w.info.native_id)).collect();
         for (id, native) in gone {
@@ -774,6 +784,11 @@ impl Reactor {
         app.hidden = snap.hidden;
         app.focused = snap.focused;
         app.without_id = snap.without_id;
+        if snap.focused.is_some_and(|focused| snap.windows.iter().all(|w| w.native_id != focused)) {
+            self.focus_off_screen.insert(pid);
+        } else {
+            self.focus_off_screen.remove(&pid);
+        }
         if snap.windows.iter().any(|w| w.fullscreen) {
             self.lists_fullscreen.insert(pid);
         } else {
@@ -1720,6 +1735,37 @@ mod tests {
         r.handle_at(Input::Tick, t0 + secs(62.1));
         r.handle_at(Input::Snapshot { pid: 2, result: Ok(AppSnapshot::default()) }, t0 + secs(62.2));
         assert!(r.lists_are_true(t0 + secs(62.2)));
+    }
+
+    /// The live test of 2026-12-23 22:01:43: the app still named a window it
+    /// no longer listed as the focused one.
+    #[test]
+    fn a_focused_window_that_is_not_listed_does_not_hide_a_fullscreen_one() {
+        let mut r = one_window_elsewhere();
+        let snapshot = AppSnapshot {
+            windows: vec![WindowInfo { fullscreen: true, ..win(12) }],
+            focused: Some(10),
+            ..Default::default()
+        };
+        r.handle(Input::Snapshot { pid: 1, result: Ok(snapshot) });
+        assert_eq!(homes(&r), (Some("1"), Some("T")), "the others are only off screen");
+    }
+
+    /// Each fullscreen video is a window of its own, remembered until its
+    /// browser quits, which can take weeks.
+    #[test]
+    fn the_windows_remembered_after_many_fullscreen_videos_are_bounded() {
+        let t0 = Instant::now();
+        let mut r = browser_in_front();
+        for i in 0..300 {
+            let t = t0 + secs(100.0 * f64::from(i));
+            let video = 1000 + i;
+            browser(&mut r, vec![WindowInfo { fullscreen: true, ..win(video) }], video, t);
+            browser(&mut r, vec![win(20)], 20, t + secs(50.0));
+            browser(&mut r, vec![win(20)], 20, t + secs(60.0));
+        }
+        assert_eq!(r.vanished.len(), MAX_VANISHED);
+        assert_eq!(r.vanished.last().map(|v| v.native_id), Some(1299), "the latest are kept");
     }
 
     #[test]
