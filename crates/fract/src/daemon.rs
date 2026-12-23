@@ -458,6 +458,20 @@ fn split_unpark(fx: Vec<Effect>) -> (Vec<(i32, Vec<(u32, fract_core::model::Rect
     (writes, forget, rest)
 }
 
+/// What a quit writes: the state file, and the hints with the whole layout,
+/// from which the next start puts every window back.
+fn to_save_on_quit(fx: Vec<Effect>) -> (Option<Journal>, Option<fract_core::tiling::HintStore>) {
+    let (mut journal, mut hints) = (None, None);
+    for effect in fx {
+        match effect {
+            Effect::SaveState(Some(j)) => journal = Some(j),
+            Effect::SaveHints(store) => hints = Some(store),
+            _ => {}
+        }
+    }
+    (journal, hints)
+}
+
 /// Waits (up to `CONFIRM_WAIT`) for every app to report its moves succeeded.
 fn wait_confirmed(confirmations: Vec<Receiver<bool>>) -> bool {
     let deadline = Instant::now() + CONFIRM_WAIT;
@@ -783,10 +797,12 @@ impl Daemon {
             fx = self.reactor.run(&Command::Enable(command::Toggle::Off)).1;
         }
         let (writes, forget, rest) = split_unpark(fx);
-        for effect in rest {
-            if let Effect::SaveState(Some(j)) = effect {
-                save_journal(&j);
-            }
+        let (journal, hints) = to_save_on_quit(rest);
+        if let Some(j) = journal {
+            save_journal(&j);
+        }
+        if let Some(store) = hints {
+            write_hints(&store);
         }
         let generation = STATE_GENERATION.load(Ordering::SeqCst);
         let confirmations = self.send_confirmed(writes);
@@ -841,7 +857,9 @@ impl Daemon {
             };
             self.enable_when_scanned = on;
             if on {
-                log!("tiling starts once every app is scanned");
+                log!(
+                    "tiling starts once every app is scanned, the screen is unlocked and no fullscreen window is in front"
+                );
             }
             return Ok(());
         }
@@ -1066,5 +1084,22 @@ impl Daemon {
         if !self.threads.get(&pid).is_some_and(|t| t.send(command)) {
             log!("no thread for app {pid}; dropped a window command");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Version 0.1.0 left the layout out: after every restart of Fract the
+    /// windows were placed by their titles and apps alone.
+    #[test]
+    fn a_quit_saves_the_layout_for_the_next_start() {
+        let mut reactor = Reactor::new(fract_core::classify::Rules::builtin());
+        reactor.run(&Command::Enable(command::Toggle::On)).0.unwrap();
+        let (_, fx) = reactor.run(&Command::Enable(command::Toggle::Off));
+        let (_, _, rest) = split_unpark(fx);
+        let (_, hints) = to_save_on_quit(rest);
+        assert!(hints.expect("the hints are saved").layout.is_some());
     }
 }

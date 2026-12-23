@@ -215,15 +215,22 @@ run macos-native-fullscreen off --window-id "$(fs_id)"
 sleep 9
 check "after fullscreen every window is on its own workspace" "$HOMES == $BEFORE"
 
+restart() {
+  run quit
+  for _ in $(seq 50); do [[ -z $(daemon_pid) ]] && break; sleep 0.1; done
+  start_daemon
+  enable
+}
+restart
+sleep 3
+check "a quit and a start put every window back on its workspace" "$HOMES == $BEFORE"
+
 # A start behind a fullscreen window finds none of the others, as one while
 # the screen is locked does. It must wait, or it takes them for new windows.
 echo >&3
 check "test window 1 goes into fullscreen by itself" 'any(.[]; .fullscreen)'
 sleep 2
-run quit
-for _ in $(seq 50); do [[ -z $(daemon_pid) ]] && break; sleep 0.1; done
-start_daemon
-enable
+restart
 sleep 3
 WAITS=$("$F" ping | jq '.enabled == false')
 check "a start behind a fullscreen window waits" "$WAITS"
